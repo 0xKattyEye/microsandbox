@@ -116,7 +116,7 @@ impl IcmpRelay {
         &self,
         frame: &[u8],
         config: &PollLoopConfig,
-        policy: &NetworkPolicy,
+        network_policy: &NetworkPolicy,
         platform_policy: Option<&NetworkPolicy>,
     ) -> bool {
         let Ok(eth) = EthernetFrame::new_checked(frame) else {
@@ -125,10 +125,10 @@ impl IcmpRelay {
 
         match eth.ethertype() {
             EthernetProtocol::Ipv4 if matches!(self.backend_v4, EchoBackend::Available) => {
-                self.try_relay_icmpv4(&eth, config, policy, platform_policy)
+                self.try_relay_icmpv4(&eth, config, network_policy, platform_policy)
             }
             EthernetProtocol::Ipv6 if matches!(self.backend_v6, EchoBackend::Available) => {
-                self.try_relay_icmpv6(&eth, config, policy, platform_policy)
+                self.try_relay_icmpv6(&eth, config, network_policy, platform_policy)
             }
             _ => false,
         }
@@ -171,7 +171,7 @@ impl IcmpRelay {
         &self,
         eth: &EthernetFrame<&[u8]>,
         config: &PollLoopConfig,
-        policy: &NetworkPolicy,
+        network_policy: &NetworkPolicy,
         platform_policy: Option<&NetworkPolicy>,
     ) -> bool {
         let Ok(ipv4) = Ipv4Packet::new_checked(eth.payload()) else {
@@ -209,7 +209,7 @@ impl IcmpRelay {
         }) {
             Some("platform_policy")
         } else {
-            policy
+            network_policy
                 .evaluate_egress_ip(dst, protocol, &self.shared)
                 .is_deny()
                 .then_some("egress_policy")
@@ -271,7 +271,7 @@ impl IcmpRelay {
         &self,
         eth: &EthernetFrame<&[u8]>,
         config: &PollLoopConfig,
-        policy: &NetworkPolicy,
+        network_policy: &NetworkPolicy,
         platform_policy: Option<&NetworkPolicy>,
     ) -> bool {
         let Ok(ipv6) = Ipv6Packet::new_checked(eth.payload()) else {
@@ -314,7 +314,7 @@ impl IcmpRelay {
         }) {
             Some("platform_policy")
         } else {
-            policy
+            network_policy
                 .evaluate_egress_ip(dst, protocol, &self.shared)
                 .is_deny()
                 .then_some("egress_policy")
