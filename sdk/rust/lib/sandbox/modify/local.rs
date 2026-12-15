@@ -15240,6 +15240,12 @@ mod tests {
         current.spec.network.strict = false;
         current.spec.labels.insert("team".into(), "old".into());
         let sandbox_id = seed_running_labeled(&local, &current, &current).await;
+        let _lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+            &local.config().run_dir(),
+            &current.spec.name,
+        )
+        .unwrap()
+        .unwrap();
         seed_running_run(&local, sandbox_id).await;
 
         let agent = local.agent_socket_paths(&current.spec.name).remove(0);
@@ -15390,6 +15396,12 @@ mod tests {
             default_ingress: Action::Deny,
         });
         let sandbox_id = seed_running_labeled(&local, &current, &current).await;
+        let _lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+            &local.config().run_dir(),
+            &current.spec.name,
+        )
+        .unwrap()
+        .unwrap();
         seed_running_run(&local, sandbox_id).await;
 
         let agent = local.agent_socket_paths(&current.spec.name).remove(0);
@@ -15577,6 +15589,12 @@ mod tests {
         current.spec.network.strict = false;
         current.spec.labels.insert("team".into(), "old".into());
         let sandbox_id = seed_running_labeled(&local, &current, &current).await;
+        let _lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+            &local.config().run_dir(),
+            &current.spec.name,
+        )
+        .unwrap()
+        .unwrap();
         seed_running_run(&local, sandbox_id).await;
 
         let agent = local.agent_socket_paths(&current.spec.name).remove(0);
