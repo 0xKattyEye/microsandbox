@@ -36,6 +36,9 @@ use crate::vm::VmConfig;
 mod labels;
 #[path = "executor/network.rs"]
 mod network;
+#[cfg(feature = "net")]
+#[path = "executor/secrets.rs"]
+mod secrets;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -1224,6 +1227,7 @@ impl RuntimeControlExecutor {
                     // Discovery reports runtime support before the client chooses a transport.
                     network_modify: self.network_modify_supported(),
                     network_guest_trust: self.network_guest_trust_supported(),
+                    secrets_install: self.secrets_install_supported(),
                 }),
                 ..Default::default()
             },

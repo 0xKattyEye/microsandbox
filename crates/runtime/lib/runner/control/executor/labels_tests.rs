@@ -263,6 +263,8 @@ async fn guest_defaults_apply_only_after_the_catalog_commits() {
                 &digest,
                 DesiredConfig::Complete(desired),
                 ActiveMetadataUpdate {
+                    #[cfg(feature = "net")]
+                    install: None,
                     labels_set: &labels,
                     labels_remove: &[],
                     exec_defaults: Some(&exec_defaults),
@@ -469,6 +471,8 @@ async fn compact_label_update_preserves_large_scripts_and_commits_mixed_desired_
             overrides: None,
         },
         ActiveMetadataUpdate {
+            #[cfg(feature = "net")]
+            install: None,
             labels_set: &labels_set,
             labels_remove: &["remove".into()],
             exec_defaults: None,
@@ -521,6 +525,8 @@ async fn compact_label_update_refuses_changed_desired_state_before_journaling() 
             overrides: None,
         },
         ActiveMetadataUpdate {
+            #[cfg(feature = "net")]
+            install: None,
             labels_set: &labels_set,
             labels_remove: &[],
             exec_defaults: None,
@@ -571,6 +577,8 @@ async fn caller_overrides_and_labels_commit_together_only_for_the_selected_docum
                 overrides: Some(&overrides),
             },
             ActiveMetadataUpdate {
+                #[cfg(feature = "net")]
+                install: None,
                 labels_set: &set,
                 labels_remove: &[],
                 exec_defaults: None,
@@ -672,6 +680,8 @@ async fn exec_defaults_update_commits_and_preserves_live_retention_evidence() {
             overrides: None,
         },
         ActiveMetadataUpdate {
+            #[cfg(feature = "net")]
+            install: None,
             labels_set: &empty_labels,
             labels_remove: &[],
             exec_defaults: Some(&exec_defaults),
@@ -757,6 +767,8 @@ async fn mixed_label_and_exec_defaults_update_commits_atomically_with_retention(
             overrides: None,
         },
         ActiveMetadataUpdate {
+            #[cfg(feature = "net")]
+            install: None,
             labels_set: &labels_set,
             labels_remove: &["remove".into()],
             exec_defaults: Some(&exec_defaults),
@@ -837,6 +849,8 @@ async fn exec_defaults_update_refuses_invalid_or_mismatched_desired_before_journ
                 overrides: None,
             },
             ActiveMetadataUpdate {
+                #[cfg(feature = "net")]
+                install: None,
                 labels_set: &empty_labels,
                 labels_remove: &[],
                 exec_defaults: Some(&exec_defaults),
