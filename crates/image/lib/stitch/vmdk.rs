@@ -35,6 +35,12 @@ pub(crate) fn format_vmdk_descriptor(mut file: impl Write, extents: &[&Path]) ->
                 format!("failed to stat extent {}: {e}", path.display()),
             )
         })?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("extent {} is not a regular file", path.display()),
+            ));
+        }
         let size = meta.len();
 
         if size % 512 != 0 {
@@ -49,7 +55,21 @@ pub(crate) fn format_vmdk_descriptor(mut file: impl Write, extents: &[&Path]) ->
 
         let sectors = size / 512;
         let abs_path = std::fs::canonicalize(path)?;
-        let abs_str = abs_path.to_string_lossy();
+        let abs_str = abs_path.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("extent {} path is not valid UTF-8", path.display()),
+            )
+        })?;
+        if abs_str.contains(['"', '\r', '\n', '\0']) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "extent {} path contains characters unsupported in VMDK descriptors",
+                    path.display()
+                ),
+            ));
+        }
 
         // Split into <= 2 GiB extent lines.
         let mut offset: u64 = 0;
@@ -61,7 +81,12 @@ pub(crate) fn format_vmdk_descriptor(mut file: impl Write, extents: &[&Path]) ->
             remaining -= chunk;
         }
 
-        total_sectors += sectors;
+        total_sectors = total_sectors.checked_add(sectors).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "total VMDK extent sectors overflowed u64",
+            )
+        })?;
     }
 
     let heads: u64 = 16;
@@ -138,5 +163,58 @@ mod tests {
         let vmdk_path = dir.path().join("test.vmdk");
         let err = write_vmdk_descriptor(&vmdk_path, &[p.as_path()]).unwrap_err();
         assert!(err.to_string().contains("not 512-byte aligned"));
+    }
+
+    #[test]
+    fn test_vmdk_rejects_non_regular_extent() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("subdir");
+        std::fs::create_dir(&sub).unwrap();
+
+        let vmdk_path = dir.path().join("test.vmdk");
+        let err = write_vmdk_descriptor(&vmdk_path, &[sub.as_path()]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_vmdk_rejects_descriptor_breaking_path_chars() {
+        for (label, name) in [
+            ("quote", "ext\"dir"),
+            ("newline", "ext\ndir"),
+            ("cr", "ext\rdir"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let sub = dir.path().join(name);
+            std::fs::create_dir(&sub).unwrap();
+            let p = sub.join("extent.bin");
+            std::fs::write(&p, vec![0u8; 4096]).unwrap();
+
+            let vmdk_path = dir.path().join("test.vmdk");
+            let err = write_vmdk_descriptor(&vmdk_path, &[p.as_path()])
+                .expect_err(&format!("{label}: expected invalid path rejection"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{label}: {err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_vmdk_rejects_non_utf8_extent_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join(OsStr::from_bytes(b"ext\xffdir"));
+        std::fs::create_dir(&sub).unwrap();
+        let p = sub.join("extent.bin");
+        std::fs::write(&p, vec![0u8; 4096]).unwrap();
+
+        let vmdk_path = dir.path().join("test.vmdk");
+        let err = write_vmdk_descriptor(&vmdk_path, &[p.as_path()]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("UTF-8"), "unexpected error: {err}");
     }
 }
