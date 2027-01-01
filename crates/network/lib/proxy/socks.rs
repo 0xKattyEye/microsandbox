@@ -5,6 +5,8 @@ use std::fmt;
 use std::io;
 #[cfg(feature = "engine")]
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(feature = "engine")]
+use std::time::Duration;
 
 use microsandbox_types::SecretSource;
 use serde::{Deserialize, Serialize};
@@ -12,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(feature = "engine")]
 use tokio::net::TcpStream;
+#[cfg(feature = "engine")]
+use tokio::time::timeout;
 #[cfg(feature = "engine")]
 use tokio_socks::tcp::Socks4Stream;
 use zeroize::Zeroizing;
@@ -25,6 +29,13 @@ use super::types::{
 };
 #[cfg(feature = "engine")]
 use crate::engine::dns::forwarder::{DnsForwarder, DnsForwarderHandle};
+
+//--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(feature = "engine")]
+const SOCKS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -194,25 +205,54 @@ impl ResolvedOutboundProxy {
                 address,
                 credentials,
             } => HttpConnectProtocol::connect(*address, destination, credentials.as_ref()).await,
-            Self::Socks4 { address, user_id } => match user_id {
-                Some(user_id) => {
-                    Socks4Stream::connect_with_userid(*address, destination, user_id).await
-                }
-                None => Socks4Stream::connect(*address, destination).await,
+            Self::Socks4 { .. } | Self::Socks5 { .. } => {
+                self.connect_with_timeout(destination, SOCKS_HANDSHAKE_TIMEOUT)
+                    .await
             }
+        }
+    }
+
+    /// Connects to `destination` through a SOCKS proxy with a handshake deadline.
+    #[cfg(feature = "engine")]
+    async fn connect_with_timeout(
+        &self,
+        destination: SocketAddr,
+        handshake_timeout: Duration,
+    ) -> io::Result<TcpStream> {
+        match self {
+            Self::HttpConnect {
+                address,
+                credentials,
+            } => HttpConnectProtocol::connect(*address, destination, credentials.as_ref()).await,
+            Self::Socks4 { address, user_id } => timeout(handshake_timeout, async {
+                match user_id {
+                    Some(user_id) => {
+                        Socks4Stream::connect_with_userid(*address, destination, user_id).await
+                    }
+                    None => Socks4Stream::connect(*address, destination).await,
+                }
+            })
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "SOCKS4 proxy handshake timed out")
+            })?
             .map(|stream| stream.into_inner())
             .map_err(io::Error::other),
             Self::Socks5 {
                 address,
                 credentials,
-            } => {
+            } => timeout(handshake_timeout, async {
                 let mut stream = TcpStream::connect(*address).await?;
                 Socks5Protocol::negotiate(&mut stream, credentials.as_ref()).await?;
                 // The bound address is informational for CONNECT. Parse it to
                 // validate the reply, but do not resolve proxy-supplied domains.
                 let _ = Socks5Protocol::command(&mut stream, 0x01, destination).await?;
                 Ok(stream)
-            }
+            })
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 proxy handshake timed out")
+            })?,
         }
     }
 
@@ -221,6 +261,17 @@ impl ResolvedOutboundProxy {
     pub(crate) async fn associate_udp(
         &self,
         dns_forwarder: Option<DnsForwarderHandle>,
+    ) -> io::Result<Socks5UdpAssociation> {
+        self.associate_udp_with_timeout(dns_forwarder, SOCKS_HANDSHAKE_TIMEOUT)
+            .await
+    }
+
+    /// Opens a SOCKS5 UDP association with a handshake deadline.
+    #[cfg(feature = "engine")]
+    async fn associate_udp_with_timeout(
+        &self,
+        dns_forwarder: Option<DnsForwarderHandle>,
+        handshake_timeout: Duration,
     ) -> io::Result<Socks5UdpAssociation> {
         let Self::Socks5 {
             address,
@@ -233,22 +284,32 @@ impl ResolvedOutboundProxy {
             ));
         };
 
-        let mut control = TcpStream::connect(*address).await?;
-        Socks5Protocol::negotiate(&mut control, credentials.as_ref()).await?;
+        let (control, relays) = timeout(handshake_timeout, async {
+            let mut control = TcpStream::connect(*address).await?;
+            Socks5Protocol::negotiate(&mut control, credentials.as_ref()).await?;
 
-        let control_local = control.local_addr()?;
-        // The UDP endpoint is not known until the proxy returns its relay.
-        // RFC 1928 requires an all-zero endpoint in that case.
-        let request_address = match control_local.ip() {
-            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-        };
-        let relays = match Socks5Protocol::command(&mut control, 0x03, request_address).await? {
-            Socks5ReplyAddress::Socket(relay) => vec![relay],
-            Socks5ReplyAddress::Domain { name, port } => {
-                Socks5Protocol::resolve_domain(dns_forwarder.as_ref(), &name, port).await?
-            }
-        };
+            let control_local = control.local_addr()?;
+            // The UDP endpoint is not known until the proxy returns its relay.
+            // RFC 1928 requires an all-zero endpoint in that case.
+            let request_address = match control_local.ip() {
+                IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            };
+            let relays = match Socks5Protocol::command(&mut control, 0x03, request_address).await? {
+                Socks5ReplyAddress::Socket(relay) => vec![relay],
+                Socks5ReplyAddress::Domain { name, port } => {
+                    Socks5Protocol::resolve_domain(dns_forwarder.as_ref(), &name, port).await?
+                }
+            };
+            io::Result::Ok((control, relays))
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "SOCKS5 UDP ASSOCIATE handshake timed out",
+            )
+        })??;
         Socks5UdpAssociation::connect(control, relays, dns_forwarder).await
     }
 }
@@ -593,7 +654,8 @@ impl Socks5Protocol {
                 })?;
                 let username = credentials.username.as_bytes();
                 let password = credentials.password.as_bytes();
-                let mut request = Vec::with_capacity(3 + username.len() + password.len());
+                let mut request =
+                    Zeroizing::new(Vec::with_capacity(3 + username.len() + password.len()));
                 request.extend_from_slice(&[0x01, username.len() as u8]);
                 request.extend_from_slice(username);
                 request.push(password.len() as u8);
@@ -669,6 +731,11 @@ impl Socks5Protocol {
             }
             0x03 => {
                 let length = stream.read_u8().await? as usize;
+                if length == 0 {
+                    return Err(Self::invalid_response(
+                        "SOCKS5 reply contains an empty domain",
+                    ));
+                }
                 let mut domain = vec![0u8; length];
                 stream.read_exact(&mut domain).await?;
                 let domain = String::from_utf8(domain).map_err(|_| {
@@ -1422,6 +1489,91 @@ mod tests {
         assert_eq!(sources, vec![target]);
         assert_eq!(&response[..received], b"hello");
 
+        proxy_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_empty_domain_in_socks5_reply() {
+        let target: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            let (mut client, _) = proxy_listener.accept().await.unwrap();
+
+            let mut greeting = [0u8; 3];
+            client.read_exact(&mut greeting).await.unwrap();
+            client.write_all(&[0x05, 0x00]).await.unwrap();
+
+            let mut request = [0u8; 10];
+            client.read_exact(&mut request).await.unwrap();
+            // ATYP=0x03 (domain), LEN=0 (invalid empty domain), PORT=0.
+            client
+                .write_all(&[0x05, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00])
+                .await
+                .unwrap();
+        });
+
+        let proxy = ResolvedOutboundProxy::Socks5 {
+            address: proxy_addr,
+            credentials: None,
+        };
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), proxy.connect(target))
+            .await
+            .expect("connect should complete promptly")
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        proxy_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_and_udp_associate_time_out_on_stalled_socks_proxy() {
+        assert_eq!(
+            super::SOCKS_HANDSHAKE_TIMEOUT,
+            std::time::Duration::from_secs(10)
+        );
+        let target: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let proxy_task = tokio::spawn(async move {
+            let mut clients = Vec::new();
+            for _ in 0..3 {
+                let (client, _) = proxy_listener.accept().await.unwrap();
+                clients.push(client);
+            }
+            let _ = hold_rx.await;
+        });
+
+        let test_timeout = std::time::Duration::from_millis(80);
+
+        let socks5 = ResolvedOutboundProxy::Socks5 {
+            address: proxy_addr,
+            credentials: None,
+        };
+        let err = socks5
+            .connect_with_timeout(target, test_timeout)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        let err = socks5
+            .associate_udp_with_timeout(None, test_timeout)
+            .await
+            .err()
+            .expect("stalled UDP ASSOCIATE should time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        let socks4 = ResolvedOutboundProxy::Socks4 {
+            address: proxy_addr,
+            user_id: None,
+        };
+        let err = socks4
+            .connect_with_timeout(target, test_timeout)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        drop(hold_tx);
         proxy_task.await.unwrap();
     }
 }
