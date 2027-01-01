@@ -1979,8 +1979,14 @@ fn parse_root_disk_image_options(
         if token.is_empty() {
             continue;
         }
-        match token.split_once('=') {
+        let option = token
+            .split_once('=')
+            .map(|(key, value)| (key.trim(), value.trim()));
+        match option {
             Some(("format", value)) => {
+                if format.is_some() {
+                    anyhow::bail!("--root-disk: duplicate format option");
+                }
                 format = Some(match value {
                     "raw" => DiskImageFormat::Raw,
                     "qcow2" => DiskImageFormat::Qcow2,
@@ -1989,7 +1995,13 @@ fn parse_root_disk_image_options(
                     ),
                 });
             }
-            Some(("fstype", value)) => fstype = Some(value.to_string()),
+            Some(("fstype", value)) => {
+                if fstype.is_some() {
+                    anyhow::bail!("--root-disk: duplicate fstype option");
+                }
+                validate_fstype_option(value)?;
+                fstype = Some(value.to_string());
+            }
             Some(("size", _)) => anyhow::bail!(
                 "--root-disk: size= is not valid for a disk image; the image file determines the size"
             ),
@@ -4711,6 +4723,14 @@ mod tests {
                 fstype: Some("ext4".into()),
             }
         );
+        assert_eq!(
+            build("./scratch.qcow2: format = qcow2 , fstype = ext4 "),
+            RootDisk::DiskImage {
+                path: "./scratch.qcow2".into(),
+                format: DiskImageFormat::Qcow2,
+                fstype: Some("ext4".into()),
+            }
+        );
     }
 
     #[test]
@@ -4732,6 +4752,18 @@ mod tests {
 
         let err = parse_root_disk_spec("./scratch.img:kind=tmpfs").unwrap_err();
         assert!(err.to_string().contains("unknown option"));
+
+        let err = parse_root_disk_spec("./scratch.img:format=raw,format=qcow2").unwrap_err();
+        assert!(err.to_string().contains("duplicate format"), "{err}");
+
+        let err = parse_root_disk_spec("./scratch.img:fstype=ext4,fstype=xfs").unwrap_err();
+        assert!(err.to_string().contains("duplicate fstype"), "{err}");
+
+        let err = parse_root_disk_spec("./scratch.img:fstype=").unwrap_err();
+        assert!(err.to_string().contains("fstype"), "{err}");
+
+        let err = parse_root_disk_spec("./scratch.img:fstype=ext4;bad").unwrap_err();
+        assert!(err.to_string().contains("must not contain"), "{err}");
 
         assert!(parse_root_disk_spec("bogus").is_err());
     }
