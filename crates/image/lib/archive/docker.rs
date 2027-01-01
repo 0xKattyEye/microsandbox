@@ -830,6 +830,7 @@ fn prepare_docker_archive(
             let Some(config_bytes) = config_blobs.get(&image.config) else {
                 break 'early_gate;
             };
+            verify_docker_config_path_digest(&image.config, config_bytes)?;
             let (_, diff_ids) = ImageConfig::parse(config_bytes)?;
             if diff_ids.len() != image.layers.len() {
                 break 'early_gate;
@@ -934,6 +935,7 @@ fn prepare_docker_archive(
 
         if required_configs.contains(&path) {
             let data = read_entry_to_vec(&mut entry, &path, ARCHIVE_METADATA_MAX_BYTES)?;
+            verify_docker_config_path_digest(&path, &data)?;
             configs.insert(path, data);
             continue;
         }
@@ -1583,6 +1585,37 @@ fn verify_docker_layer_path_digest(path: &str, digest: &str) -> ImageResult<()> 
     }
 
     Ok(())
+}
+
+fn verify_docker_config_path_digest(path: &str, bytes: &[u8]) -> ImageResult<()> {
+    let Some(expected_hex) = docker_config_path_sha256(path) else {
+        return Ok(());
+    };
+
+    let actual_hex = sha256_hex(bytes);
+    if actual_hex != expected_hex {
+        return Err(ImageError::ManifestParse(format!(
+            "docker archive config path {path} digest mismatch: expected sha256:{expected_hex}, got sha256:{actual_hex}"
+        )));
+    }
+
+    Ok(())
+}
+
+fn docker_config_path_sha256(path: &str) -> Option<&str> {
+    if let Some(hex) = path.strip_prefix("blobs/sha256/") {
+        (!hex.contains('/')).then_some(hex)
+    } else {
+        let hex = path.strip_suffix(".json")?;
+        (!hex.contains('/') && is_sha256_hex(hex)).then_some(hex)
+    }
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn create_unique_temp_file(dir: &Path, prefix: &str, suffix: &str) -> ImageResult<(File, PathBuf)> {
@@ -2472,6 +2505,122 @@ mod tests {
             .unwrap_err();
 
         assert!(err.to_string().contains("digest mismatch"));
+    }
+
+    #[test]
+    fn docker_archive_rejects_mismatched_blob_config_path() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let temp = tempdir().unwrap();
+        let input = temp.path().join("bad-config-blob-path.tar");
+        let layer_bytes = simple_layer_tar();
+        let diff_id = format!("sha256:{}", sha256_hex(&layer_bytes));
+        let config_bytes = test_config_bytes(&diff_id);
+        let config_name = format!("blobs/sha256/{:064x}", 1u8);
+        let layer_name = format!("blobs/sha256/{}", sha256_hex(&layer_bytes));
+
+        write_test_docker_archive_entries(
+            &input,
+            "bad-config-blob-path:latest",
+            config_name,
+            layer_name,
+            config_bytes,
+            layer_bytes,
+        );
+
+        let err = runtime
+            .block_on(load_archive(
+                &temp.path().join("cache"),
+                &input,
+                ImageLoadOptions::default(),
+            ))
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains("digest mismatch"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn docker_archive_rejects_mismatched_legacy_json_config_path() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let temp = tempdir().unwrap();
+        let input = temp.path().join("bad-config-json-path.tar");
+        let layer_bytes = simple_layer_tar();
+        let diff_id = format!("sha256:{}", sha256_hex(&layer_bytes));
+        let config_bytes = test_config_bytes(&diff_id);
+        let config_name = format!("{:064x}.json", 1u8);
+
+        write_test_docker_archive_entries(
+            &input,
+            "bad-config-json-path:latest",
+            config_name,
+            "layer/layer.tar".into(),
+            config_bytes,
+            layer_bytes,
+        );
+
+        let err = runtime
+            .block_on(load_archive(
+                &temp.path().join("cache"),
+                &input,
+                ImageLoadOptions::default(),
+            ))
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains("digest mismatch"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn docker_archive_rejects_mismatched_config_path_even_when_warm() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let temp = tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let layer_bytes = simple_layer_tar();
+        let diff_id = format!("sha256:{}", sha256_hex(&layer_bytes));
+        let config_bytes = test_config_bytes(&diff_id);
+
+        let valid = temp.path().join("valid.tar");
+        write_test_docker_archive_entries(
+            &valid,
+            "warm-config-check:latest",
+            format!("blobs/sha256/{}", sha256_hex(&config_bytes)),
+            format!("blobs/sha256/{}", sha256_hex(&layer_bytes)),
+            config_bytes.clone(),
+            layer_bytes.clone(),
+        );
+        runtime
+            .block_on(load_archive(&cache, &valid, ImageLoadOptions::default()))
+            .unwrap();
+
+        let tampered = temp.path().join("tampered.tar");
+        write_test_docker_archive_entries(
+            &tampered,
+            "warm-config-check:latest",
+            format!("blobs/sha256/{:064x}", 2u8),
+            format!("blobs/sha256/{}", sha256_hex(&layer_bytes)),
+            config_bytes,
+            layer_bytes,
+        );
+        let err = runtime
+            .block_on(load_archive(&cache, &tampered, ImageLoadOptions::default()))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("digest mismatch"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
