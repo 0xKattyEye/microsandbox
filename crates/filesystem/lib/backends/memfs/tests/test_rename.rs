@@ -277,3 +277,149 @@ fn test_rename_onto_init_krun_rejected() {
     );
     MemFsTestSandbox::assert_errno(result, LINUX_EACCES);
 }
+
+#[test]
+fn test_rename_dir_into_self_or_descendant_rejected() {
+    let sb = MemFsTestSandbox::new();
+    let dir_a = sb.fuse_mkdir_root("dir_a").unwrap();
+    let dir_b = sb.fuse_mkdir(dir_a.inode, "dir_b", 0o755).unwrap();
+    let dir_c = sb.fuse_mkdir(dir_b.inode, "dir_c", 0o755).unwrap();
+
+    // Moving dir_a into itself must fail with EINVAL.
+    let into_self = sb.fs.rename(
+        MemFsTestSandbox::ctx(),
+        ROOT_INODE,
+        &MemFsTestSandbox::cstr("dir_a"),
+        dir_a.inode,
+        &MemFsTestSandbox::cstr("moved"),
+        0,
+    );
+    MemFsTestSandbox::assert_errno(into_self, LINUX_EINVAL);
+
+    // Moving dir_a into a nested descendant must fail with EINVAL.
+    let into_descendant = sb.fs.rename(
+        MemFsTestSandbox::ctx(),
+        ROOT_INODE,
+        &MemFsTestSandbox::cstr("dir_a"),
+        dir_c.inode,
+        &MemFsTestSandbox::cstr("moved"),
+        0,
+    );
+    MemFsTestSandbox::assert_errno(into_descendant, LINUX_EINVAL);
+
+    // RENAME_EXCHANGE between an ancestor directory and its descendant must also fail with EINVAL.
+    let exchange_ancestor = sb.fs.rename(
+        MemFsTestSandbox::ctx(),
+        ROOT_INODE,
+        &MemFsTestSandbox::cstr("dir_a"),
+        dir_b.inode,
+        &MemFsTestSandbox::cstr("dir_c"),
+        2, // RENAME_EXCHANGE
+    );
+    MemFsTestSandbox::assert_errno(exchange_ancestor, LINUX_EINVAL);
+
+    // Original tree structure must remain intact.
+    let looked_a = sb.lookup_root("dir_a").unwrap();
+    assert_eq!(looked_a.inode, dir_a.inode);
+    let looked_b = sb.lookup(dir_a.inode, "dir_b").unwrap();
+    assert_eq!(looked_b.inode, dir_b.inode);
+}
+
+#[test]
+fn test_rename_hardlink_onto_same_inode_preserves_nlink() {
+    let sb = MemFsTestSandbox::new();
+    let ino = sb
+        .create_file_with_content(ROOT_INODE, "link_a.txt", b"shared")
+        .unwrap();
+    let linked = sb
+        .fs
+        .link(
+            MemFsTestSandbox::ctx(),
+            ino,
+            ROOT_INODE,
+            &MemFsTestSandbox::cstr("link_b.txt"),
+        )
+        .unwrap();
+    assert_eq!(linked.attr.st_ino, ino);
+    assert_eq!(linked.attr.st_nlink, 2);
+
+    // Normal rename between two hard links to the same inode is a no-op.
+    sb.fs
+        .rename(
+            MemFsTestSandbox::ctx(),
+            ROOT_INODE,
+            &MemFsTestSandbox::cstr("link_a.txt"),
+            ROOT_INODE,
+            &MemFsTestSandbox::cstr("link_b.txt"),
+            0,
+        )
+        .unwrap();
+
+    let (st, _) = sb.fs.getattr(MemFsTestSandbox::ctx(), ino, None).unwrap();
+    assert_eq!(st.st_nlink, 2);
+
+    // RENAME_NOREPLACE onto another hard link to the same inode must fail with EEXIST.
+    let noreplace = sb.fs.rename(
+        MemFsTestSandbox::ctx(),
+        ROOT_INODE,
+        &MemFsTestSandbox::cstr("link_a.txt"),
+        ROOT_INODE,
+        &MemFsTestSandbox::cstr("link_b.txt"),
+        1, // RENAME_NOREPLACE
+    );
+    MemFsTestSandbox::assert_errno(noreplace, LINUX_EEXIST);
+
+    let (st_after, _) = sb.fs.getattr(MemFsTestSandbox::ctx(), ino, None).unwrap();
+    assert_eq!(st_after.st_nlink, 2);
+}
+
+#[test]
+fn test_rename_same_name_validates_source_and_flags() {
+    let sb = MemFsTestSandbox::new();
+    let (file_entry, _) = sb.fuse_create_root("exist.txt").unwrap();
+
+    // Same-name rename of a missing entry must return ENOENT.
+    let missing = sb.fs.rename(
+        MemFsTestSandbox::ctx(),
+        ROOT_INODE,
+        &MemFsTestSandbox::cstr("missing.txt"),
+        ROOT_INODE,
+        &MemFsTestSandbox::cstr("missing.txt"),
+        0,
+    );
+    MemFsTestSandbox::assert_errno(missing, LINUX_ENOENT);
+
+    // Same-name rename with a non-directory parent inode must return ENOTDIR.
+    let non_dir = sb.fs.rename(
+        MemFsTestSandbox::ctx(),
+        file_entry.inode,
+        &MemFsTestSandbox::cstr("child"),
+        file_entry.inode,
+        &MemFsTestSandbox::cstr("child"),
+        0,
+    );
+    MemFsTestSandbox::assert_errno(non_dir, LINUX_ENOTDIR);
+
+    // Same-name rename of an existing file with RENAME_NOREPLACE must return EEXIST.
+    let noreplace = sb.fs.rename(
+        MemFsTestSandbox::ctx(),
+        ROOT_INODE,
+        &MemFsTestSandbox::cstr("exist.txt"),
+        ROOT_INODE,
+        &MemFsTestSandbox::cstr("exist.txt"),
+        1, // RENAME_NOREPLACE
+    );
+    MemFsTestSandbox::assert_errno(noreplace, LINUX_EEXIST);
+
+    // Plain same-name rename of an existing file remains a no-op.
+    sb.fs
+        .rename(
+            MemFsTestSandbox::ctx(),
+            ROOT_INODE,
+            &MemFsTestSandbox::cstr("exist.txt"),
+            ROOT_INODE,
+            &MemFsTestSandbox::cstr("exist.txt"),
+            0,
+        )
+        .unwrap();
+}

@@ -1,6 +1,7 @@
 //! Deletion operations: unlink, rmdir, rename.
 
 use std::{
+    collections::HashSet,
     ffi::CStr,
     io,
     sync::{Arc, atomic::Ordering},
@@ -169,11 +170,6 @@ pub(crate) fn do_rename(
         return Err(platform::eacces());
     }
 
-    // No-op if same parent and same name.
-    if olddir == newdir && old_bytes == new_bytes {
-        return Ok(());
-    }
-
     let old_parent = inode::get_node(fs, olddir)?;
     let new_parent = if newdir == olddir {
         Arc::clone(&old_parent)
@@ -195,6 +191,14 @@ pub(crate) fn do_rename(
     let source_node = inode::get_node(fs, source_ino)?;
     let source_is_dir = source_node.kind == platform::MODE_DIR;
 
+    // No-op if same parent and same name, after confirming the source exists.
+    if olddir == newdir && old_bytes == new_bytes {
+        if flags & RENAME_NOREPLACE != 0 {
+            return Err(platform::eexist());
+        }
+        return Ok(());
+    }
+
     // Check destination.
     let dest_ino = match &new_parent.content {
         InodeContent::Directory { children, .. } => {
@@ -208,6 +212,14 @@ pub(crate) fn do_rename(
     if flags & RENAME_EXCHANGE != 0 {
         let dest = dest_ino.ok_or_else(platform::enoent)?;
         let dest_node = inode::get_node(fs, dest)?;
+        let dest_is_dir = dest_node.kind == platform::MODE_DIR;
+
+        if source_is_dir && is_ancestor_or_self(fs, source_ino, newdir)? {
+            return Err(platform::einval());
+        }
+        if dest_is_dir && is_ancestor_or_self(fs, dest, olddir)? {
+            return Err(platform::einval());
+        }
 
         // Swap entries in directories.
         if olddir == newdir {
@@ -232,7 +244,6 @@ pub(crate) fn do_rename(
         {
             parent.store(newdir, Ordering::Relaxed);
         }
-        let dest_is_dir = dest_node.kind == platform::MODE_DIR;
         if dest_is_dir
             && olddir != newdir
             && let InodeContent::Directory { parent, .. } = &dest_node.content
@@ -266,6 +277,16 @@ pub(crate) fn do_rename(
     // RENAME_NOREPLACE: fail if destination exists.
     if flags & RENAME_NOREPLACE != 0 && dest_ino.is_some() {
         return Err(platform::eexist());
+    }
+
+    // POSIX: renaming a hard link onto another link to the same inode is a no-op.
+    if dest_ino == Some(source_ino) {
+        return Ok(());
+    }
+
+    // Reject moving a directory into itself or any of its descendants.
+    if source_is_dir && is_ancestor_or_self(fs, source_ino, newdir)? {
+        return Err(platform::einval());
     }
 
     // Handle existing destination.
@@ -368,4 +389,26 @@ pub(crate) fn do_rename(
     }
 
     Ok(())
+}
+
+/// Return `true` if `ancestor_ino` is equal to or an ancestor of `current_ino`.
+fn is_ancestor_or_self(fs: &MemFs, ancestor_ino: u64, mut current_ino: u64) -> io::Result<bool> {
+    let mut visited = HashSet::new();
+    loop {
+        if current_ino == ancestor_ino {
+            return Ok(true);
+        }
+        if current_ino == ROOT_INODE || !visited.insert(current_ino) {
+            return Ok(false);
+        }
+        let node = inode::get_node(fs, current_ino)?;
+        let parent_ino = match &node.content {
+            InodeContent::Directory { parent, .. } => parent.load(Ordering::Relaxed),
+            _ => return Ok(false),
+        };
+        if parent_ino == current_ino {
+            return Ok(false);
+        }
+        current_ino = parent_ino;
+    }
 }

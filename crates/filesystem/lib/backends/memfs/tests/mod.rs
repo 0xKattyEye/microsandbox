@@ -34,6 +34,7 @@ const LINUX_ENOENT: i32 = 2;
 const LINUX_EBADF: i32 = 9;
 const LINUX_EACCES: i32 = 13;
 const LINUX_EEXIST: i32 = 17;
+const LINUX_ENOTDIR: i32 = 20;
 const LINUX_EISDIR: i32 = 21;
 const LINUX_EINVAL: i32 = 22;
 const LINUX_ENOSPC: i32 = 28;
