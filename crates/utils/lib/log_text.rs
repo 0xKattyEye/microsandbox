@@ -78,17 +78,30 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks(4) {
+    let last_chunk = bytes.len() / 4 - 1;
+    for (chunk_idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = chunk_idx == last_chunk;
         let mut vals = [0u8; 4];
         let mut pad = 0usize;
         for (i, &b) in chunk.iter().enumerate() {
             if b == b'=' {
+                if !is_last || i < 2 {
+                    return None;
+                }
                 pad += 1;
                 vals[i] = 0;
+            } else if pad > 0 {
+                return None;
             } else {
                 let idx = TABLE.iter().position(|&t| t == b)?;
                 vals[i] = idx as u8;
             }
+        }
+        if pad == 1 && (vals[2] & 0x03) != 0 {
+            return None;
+        }
+        if pad == 2 && (vals[1] & 0x0f) != 0 {
+            return None;
         }
         let n = ((vals[0] as u32) << 18)
             | ((vals[1] as u32) << 12)
@@ -142,6 +155,21 @@ mod tests {
     #[test]
     fn base64_decode_basic() {
         assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(base64_decode("YQ==").unwrap(), b"a");
+        assert_eq!(base64_decode("YWI=").unwrap(), b"ab");
         assert_eq!(base64_decode("").unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn base64_decode_rejects_malformed_padding() {
+        for malformed in [
+            "====", "A===", "=AAA", "A=AA", "AA=A", "AA==AAAA", "AA==AA==", "YR==", "YWJ=",
+        ] {
+            assert_eq!(
+                base64_decode(malformed),
+                None,
+                "expected {malformed:?} to be rejected"
+            );
+        }
     }
 }
