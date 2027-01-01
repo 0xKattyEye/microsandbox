@@ -3262,7 +3262,10 @@ pub(crate) fn parse_secret(spec: &str, command: &str) -> anyhow::Result<ParsedSe
         .map(ToString::to_string)
         .collect();
 
-    if env_var.is_empty() || allowed_hosts.is_empty() {
+    if env_var.trim().is_empty()
+        || env_var.chars().any(char::is_whitespace)
+        || allowed_hosts.is_empty()
+    {
         anyhow::bail!("secret must be in format ENV[:OPTIONS]@HOST[,HOST...] (all parts required)");
     }
 
@@ -3312,11 +3315,8 @@ pub(crate) fn parse_secret(spec: &str, command: &str) -> anyhow::Result<ParsedSe
                     if header_scope_selected {
                         anyhow::bail!("secret `headers=` scope may be specified only once");
                     }
-                    let raw = value.trim_start_matches("headers=");
-                    let fields = raw
-                        .strip_prefix('[')
-                        .and_then(|value| value.strip_suffix(']'))
-                        .unwrap_or(raw);
+                    let raw = value.strip_prefix("headers=").unwrap_or_default();
+                    let fields = strip_secret_list_brackets(raw, "header scope")?;
                     let mut parsed_fields: Vec<String> = Vec::new();
                     let mut all_headers = false;
                     for field in fields
@@ -3328,6 +3328,9 @@ pub(crate) fn parse_secret(spec: &str, command: &str) -> anyhow::Result<ParsedSe
                             // `headers=*` restores the default of all headers.
                             all_headers = true;
                             continue;
+                        }
+                        if field.contains('=') {
+                            anyhow::bail!("invalid secret header field: {field}");
                         }
                         if !parsed_fields
                             .iter()
@@ -3364,11 +3367,8 @@ pub(crate) fn parse_secret(spec: &str, command: &str) -> anyhow::Result<ParsedSe
                     header_scope_selected = true;
                 }
                 value if value.starts_with("passthrough=") => {
-                    let hosts = value.trim_start_matches("passthrough=");
-                    let hosts = hosts
-                        .strip_prefix('[')
-                        .and_then(|value| value.strip_suffix(']'))
-                        .unwrap_or(hosts);
+                    let hosts = value.strip_prefix("passthrough=").unwrap_or_default();
+                    let hosts = strip_secret_list_brackets(hosts, "passthrough")?;
                     let parsed_hosts = hosts
                         .split(',')
                         .map(str::trim)
@@ -3377,6 +3377,9 @@ pub(crate) fn parse_secret(spec: &str, command: &str) -> anyhow::Result<ParsedSe
                         .collect::<Vec<_>>();
                     if parsed_hosts.is_empty() {
                         anyhow::bail!("secret passthrough requires at least one host");
+                    }
+                    if let Some(bad) = parsed_hosts.iter().find(|host| host.contains('=')) {
+                        anyhow::bail!("invalid secret passthrough host: {bad}");
                     }
                     extend_unique(&mut parsed.passthrough_hosts, parsed_hosts);
                 }
@@ -3447,7 +3450,7 @@ pub(crate) fn merge_secrets(
     Ok(specs)
 }
 
-/// Split comma-separated secret options while retaining bracketed host lists.
+/// Split comma-separated secret options while retaining bracketed lists.
 fn split_secret_options(options: &str) -> anyhow::Result<Vec<String>> {
     let mut result = Vec::new();
     let mut start = 0;
@@ -3455,7 +3458,9 @@ fn split_secret_options(options: &str) -> anyhow::Result<Vec<String>> {
     for (index, ch) in options.char_indices() {
         match ch {
             '[' if !bracketed => bracketed = true,
+            '[' => anyhow::bail!("secret options must not contain nested `[`"),
             ']' if bracketed => bracketed = false,
+            ']' => anyhow::bail!("secret options contain an unmatched `]`"),
             ',' if !bracketed => {
                 result.push(options[start..index].trim().to_string());
                 start = index + 1;
@@ -3464,13 +3469,33 @@ fn split_secret_options(options: &str) -> anyhow::Result<Vec<String>> {
         }
     }
     if bracketed {
-        anyhow::bail!("secret passthrough host list is missing a closing `]`");
+        anyhow::bail!("secret option bracketed list is missing a closing `]`");
     }
     result.push(options[start..].trim().to_string());
     if result.iter().any(String::is_empty) {
         anyhow::bail!("secret options must not be empty");
     }
     Ok(result)
+}
+
+/// Strip matching `[...]` brackets around a secret option list and reject malformed brackets.
+fn strip_secret_list_brackets<'a>(raw: &'a str, label: &str) -> anyhow::Result<&'a str> {
+    if raw.starts_with('[') || raw.ends_with(']') {
+        let Some(inner) = raw
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        else {
+            anyhow::bail!("secret {label} bracketed list must be enclosed in `[` and `]`");
+        };
+        if inner.contains(['[', ']']) {
+            anyhow::bail!("secret {label} bracketed list must not contain nested brackets");
+        }
+        return Ok(inner);
+    }
+    if raw.contains(['[', ']']) {
+        anyhow::bail!("secret {label} list contains unexpected brackets");
+    }
+    Ok(raw)
 }
 
 /// Intersect two header-field allowlists, where an empty list means "all".
@@ -4344,6 +4369,31 @@ mod tests {
         assert!(parse_secret("API_KEY", "create").is_err());
         assert!(parse_secret("@api.example.com", "create").is_err());
         assert!(parse_secret("API_KEY@", "create").is_err());
+        assert!(parse_secret("   @api.example.com", "create").is_err());
+        assert!(parse_secret("API KEY@api.example.com", "create").is_err());
+    }
+
+    #[test]
+    fn parse_secret_rejects_malformed_brackets_and_repeated_prefixes() {
+        for spec in [
+            "API_KEY:headers=[authorization]]@api.example.com",
+            "API_KEY:headers=authorization]@api.example.com",
+            "API_KEY:headers=[authorization]extra@api.example.com",
+            "API_KEY:headers=a[b]@api.example.com",
+            "API_KEY:headers=[[authorization]]@api.example.com",
+            "API_KEY:headers=headers=authorization@api.example.com",
+            "API_KEY:passthrough=[api.example.com]]@github.com",
+            "API_KEY:passthrough=api.example.com]@github.com",
+            "API_KEY:passthrough=[api.example.com]extra@github.com",
+            "API_KEY:passthrough=a[b]@github.com",
+            "API_KEY:passthrough=passthrough=api.example.com@github.com",
+            "API_KEY:headers=[authorization@api.example.com",
+        ] {
+            assert!(
+                parse_secret(spec, "create").is_err(),
+                "expected malformed secret spec to be rejected: {spec}"
+            );
+        }
     }
 
     #[cfg(feature = "net")]
