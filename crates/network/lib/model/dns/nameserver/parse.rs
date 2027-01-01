@@ -77,12 +77,13 @@ impl Nameserver {
 
         // HOST:PORT. `rsplit_once` so we don't get confused by port-less IPv6
         // forms (those are handled above). Reject when the host segment would
-        // itself parse as an IPv6 address — that means the user wrote a bare
-        // v6 literal without brackets and the `:` is an IPv6 separator.
+        // itself parse as an IP address — that means the user wrote a bare IP
+        // with a trailing `:` or malformed port rather than a hostname.
         if let Some((host, port)) = s.rsplit_once(':')
-            && !host.is_empty()
-            && !host.contains(':')
+            && is_valid_hostname(host)
             && host.parse::<IpAddr>().is_err()
+            && !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
             && let Ok(port) = port.parse::<u16>()
         {
             return Ok(Self::Host {
@@ -93,7 +94,7 @@ impl Nameserver {
 
         // Bare hostname. Reject anything with whitespace or characters that
         // couldn't form a DNS label.
-        if !s.contains(char::is_whitespace) && !s.contains(':') {
+        if is_valid_hostname(s) {
             return Ok(Self::Host {
                 host: s.to_owned(),
                 port: DEFAULT_DNS_PORT,
@@ -102,6 +103,15 @@ impl Nameserver {
 
         Err(ParseNameserverError(input.to_owned()))
     }
+}
+
+fn is_valid_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && !host.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, ':' | '/' | '?' | '#' | '@' | '[' | ']')
+        })
 }
 
 /// Parse a user-supplied nameserver string.
@@ -241,6 +251,30 @@ mod tests {
     #[test]
     fn rejects_embedded_whitespace() {
         assert!("dns google".parse::<Nameserver>().is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_host_and_signed_port_with_port() {
+        for bad in [
+            "dns google:53",
+            "dns\tgoogle:53",
+            "dns\ngoogle:53",
+            "dns/google:53",
+            "dns.google/path:53",
+            "[dns.google]:53",
+            "[1.1.1.1]:53",
+            "dns.google:+53",
+            "dns.google:-1",
+            "user@dns.google:53",
+            "dns\x00.google:53",
+            "dns/google",
+            "[1.1.1.1]",
+        ] {
+            assert!(
+                bad.parse::<Nameserver>().is_err(),
+                "{bad:?} should not parse as a valid Nameserver"
+            );
+        }
     }
 
     #[test]
