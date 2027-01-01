@@ -412,12 +412,36 @@ impl Socks5UdpAssociation {
         self.socket.send(&datagram).await.map(|_| payload.len())
     }
 
+    /// Waits until the UDP relay socket is ready to receive a datagram.
+    pub(crate) async fn readable(&self) -> io::Result<()> {
+        self.socket.readable().await
+    }
+
+    /// Receives one already-ready payload without blocking and returns the remote
+    /// endpoints encoded by the proxy.
+    pub(crate) async fn try_recv_from(
+        &self,
+        buffer: &mut [u8],
+    ) -> io::Result<(usize, Vec<SocketAddr>)> {
+        let received = self.socket.try_recv(buffer)?;
+        self.decode_datagram(received, buffer).await
+    }
+
     /// Receives one payload and returns the remote endpoints encoded by the proxy.
+    #[cfg(test)]
     pub(crate) async fn recv_from(
         &self,
         buffer: &mut [u8],
     ) -> io::Result<(usize, Vec<SocketAddr>)> {
         let received = self.socket.recv(buffer).await?;
+        self.decode_datagram(received, buffer).await
+    }
+
+    async fn decode_datagram(
+        &self,
+        received: usize,
+        buffer: &mut [u8],
+    ) -> io::Result<(usize, Vec<SocketAddr>)> {
         let (header_len, source) = Socks5Protocol::decode_udp_header(&buffer[..received])?;
         let sources = match source {
             Socks5ReplyAddress::Socket(source) => vec![source],
@@ -1421,6 +1445,66 @@ mod tests {
         let (received, sources) = association.recv_from(&mut response).await.unwrap();
         assert_eq!(sources, vec![target]);
         assert_eq!(&response[..received], b"hello");
+
+        proxy_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_association_readable_and_try_recv_from_drain_ready_datagrams() {
+        let target: SocketAddr = "93.184.216.34:5353".parse().unwrap();
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        let proxy_task = tokio::spawn(async move {
+            let (mut control, _) = proxy_listener.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            control.read_exact(&mut greeting).await.unwrap();
+            control.write_all(&[0x05, 0x00]).await.unwrap();
+
+            let mut request = [0u8; 10];
+            control.read_exact(&mut request).await.unwrap();
+            let mut response = vec![0x05, 0x00, 0x00, 0x01];
+            let SocketAddr::V4(relay_addr) = relay_addr else {
+                unreachable!()
+            };
+            response.extend_from_slice(&relay_addr.ip().octets());
+            response.extend_from_slice(&relay_addr.port().to_be_bytes());
+            control.write_all(&response).await.unwrap();
+
+            let mut datagram = [0u8; 64];
+            let (received, client) = relay.recv_from(&mut datagram).await.unwrap();
+            // Return two replies back-to-back to verify draining via readable + try_recv_from.
+            relay.send_to(&datagram[..received], client).await.unwrap();
+            relay.send_to(&datagram[..received], client).await.unwrap();
+        });
+
+        let proxy = ResolvedOutboundProxy::Socks5 {
+            address: proxy_addr,
+            credentials: None,
+        };
+        let association = proxy.associate_udp(None).await.unwrap();
+        let mut buf = [0u8; 64];
+        let err = association.try_recv_from(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+        association.send_to(b"ping", target).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), association.readable())
+            .await
+            .expect("socket should become readable")
+            .unwrap();
+
+        let (len1, sources1) = association.try_recv_from(&mut buf).await.unwrap();
+        assert_eq!(sources1, vec![target]);
+        assert_eq!(&buf[..len1], b"ping");
+
+        let (len2, sources2) = association.try_recv_from(&mut buf).await.unwrap();
+        assert_eq!(sources2, vec![target]);
+        assert_eq!(&buf[..len2], b"ping");
+
+        let err = association.try_recv_from(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
 
         proxy_task.await.unwrap();
     }

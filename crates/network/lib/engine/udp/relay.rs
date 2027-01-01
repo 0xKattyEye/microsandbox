@@ -11,8 +11,8 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -73,6 +73,13 @@ const IPV6_FRAGMENT_HDR_LEN: usize = 8;
 /// UDP header length.
 const UDP_HDR_LEN: usize = 8;
 
+/// Maximum idle receive buffers retained across all UDP relay sessions.
+///
+/// Sessions borrow a buffer only while draining ready datagrams and return it
+/// immediately afterward so idle sessions do not retain 64 KiB each for
+/// `SESSION_TIMEOUT`.
+const MAX_POOLED_RECV_BUFFERS: usize = 32;
+
 /// IPv4 identification sequence for fragmented guest-bound UDP responses.
 static NEXT_IPV4_RESPONSE_IDENT: AtomicU16 = AtomicU16::new(1);
 
@@ -101,6 +108,49 @@ pub struct UdpRelay {
     tokio_handle: tokio::runtime::Handle,
     outbound_proxy: Option<Arc<ResolvedOutboundProxy>>,
     dns_forwarder: Option<DnsForwarderHandle>,
+    recv_pool: Arc<UdpRecvBufferPool>,
+}
+
+/// Bounded shared pool of `RECV_BUF_SIZE` receive buffers for UDP relay tasks.
+struct UdpRecvBufferPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+}
+
+impl UdpRecvBufferPool {
+    fn new() -> Self {
+        Self {
+            buffers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn acquire(&self) -> Vec<u8> {
+        let mut buffers = self
+            .buffers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        buffers.pop().unwrap_or_else(|| vec![0u8; RECV_BUF_SIZE])
+    }
+
+    fn release(&self, buf: Vec<u8>) {
+        if buf.len() != RECV_BUF_SIZE {
+            return;
+        }
+        let mut buffers = self
+            .buffers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if buffers.len() < MAX_POOLED_RECV_BUFFERS {
+            buffers.push(buf);
+        }
+    }
+
+    #[cfg(test)]
+    fn pooled_count(&self) -> usize {
+        self.buffers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
 }
 
 /// Upstream transport selected for a UDP relay session.
@@ -168,6 +218,7 @@ impl UdpRelay {
             tokio_handle,
             outbound_proxy,
             dns_forwarder: None,
+            recv_pool: Arc::new(UdpRecvBufferPool::new()),
         }
     }
 
@@ -333,6 +384,7 @@ impl UdpRelay {
         let guest_mac = self.guest_mac;
         let mtu = self.mtu;
         let dns_forwarder = self.dns_forwarder.clone();
+        let recv_pool = Arc::clone(&self.recv_pool);
         let task_queued_bytes = queued_bytes.clone();
         self.tokio_handle.spawn(async move {
             let result = match upstream {
@@ -349,6 +401,7 @@ impl UdpRelay {
                         mtu,
                         outbound_proxy,
                         dns_forwarder,
+                        recv_pool,
                     )
                     .await
                 }
@@ -363,6 +416,7 @@ impl UdpRelay {
                         gateway_mac,
                         guest_mac,
                         mtu,
+                        recv_pool,
                     )
                     .await
                 }
@@ -493,13 +547,13 @@ impl UdpRelay {
         gateway_mac: EthernetAddress,
         guest_mac: EthernetAddress,
         mtu: usize,
+        recv_pool: Arc<UdpRecvBufferPool>,
     ) -> std::io::Result<()> {
         let socket = open_udp_socket(host_dst)?;
         // Connect to the destination to restrict accepted source addresses,
         // preventing host-network entities from injecting spoofed datagrams.
         socket.connect(host_dst).await?;
 
-        let mut recv_buf = vec![0u8; RECV_BUF_SIZE];
         let mut pmtu_contexts = VecDeque::new();
         let timeout = SESSION_TIMEOUT;
 
@@ -560,42 +614,47 @@ impl UdpRelay {
                     }
 
                     if ready.is_readable() {
-                        match socket.try_recv(&mut recv_buf) {
-                            Ok(n) => {
-                                if let Some(frames) = construct_udp_response_frames(
-                                    guest_dst,
-                                    guest_src,
-                                    &recv_buf[..n],
-                                    gateway_mac,
-                                    guest_mac,
-                                    mtu,
-                                ) {
-                                    for frame in frames {
-                                        if !shared.push_rx_frame_and_wake(frame) {
-                                            tracing::debug!("UDP relay response dropped because rx_ring is full");
-                                            break;
+                        let mut recv_buf = recv_pool.acquire();
+                        let recv_result = loop {
+                            match socket.try_recv(&mut recv_buf) {
+                                Ok(n) => {
+                                    if let Some(frames) = construct_udp_response_frames(
+                                        guest_dst,
+                                        guest_src,
+                                        &recv_buf[..n],
+                                        gateway_mac,
+                                        guest_mac,
+                                        mtu,
+                                    ) {
+                                        for frame in frames {
+                                            if !shared.push_rx_frame_and_wake(frame) {
+                                                tracing::debug!("UDP relay response dropped because rx_ring is full");
+                                                break;
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                            Err(e) if is_message_size_error(&e) => {
-                                if let Some(original_ip_packet) =
-                                    take_pmtu_context_without_mtu(&mut pmtu_contexts)
-                                {
-                                    inject_packet_too_big(
-                                        &shared,
-                                        original_ip_packet.as_ref(),
-                                        socket_path_mtu(&socket, host_dst).ok(),
-                                        gateway_mac,
-                                        guest_mac,
-                                    );
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(()),
+                                Err(e) if is_message_size_error(&e) => {
+                                    if let Some(original_ip_packet) =
+                                        take_pmtu_context_without_mtu(&mut pmtu_contexts)
+                                    {
+                                        inject_packet_too_big(
+                                            &shared,
+                                            original_ip_packet.as_ref(),
+                                            socket_path_mtu(&socket, host_dst).ok(),
+                                            gateway_mac,
+                                            guest_mac,
+                                        );
+                                    }
                                 }
+                                Err(e) => break Err(e),
                             }
-                            Err(e) => {
-                                tracing::debug!(error = %e, "UDP relay recv failed");
-                                break;
-                            }
+                        };
+                        recv_pool.release(recv_buf);
+                        if let Err(e) = recv_result {
+                            tracing::debug!(error = %e, "UDP relay recv failed");
+                            break;
                         }
                     }
                 }
@@ -628,9 +687,9 @@ impl UdpRelay {
         mtu: usize,
         outbound_proxy: Arc<ResolvedOutboundProxy>,
         dns_forwarder: Option<DnsForwarderHandle>,
+        recv_pool: Arc<UdpRecvBufferPool>,
     ) -> io::Result<()> {
         let association = outbound_proxy.associate_udp(dns_forwarder).await?;
-        let mut recv_buf = vec![0u8; RECV_BUF_SIZE];
 
         loop {
             tokio::select! {
@@ -655,44 +714,51 @@ impl UdpRelay {
                     }
                 }
 
-                result = association.recv_from(&mut recv_buf) => {
-                    match result {
-                        Ok((received, sources)) if sources.contains(&host_dst) => {
-                            if let Some(frames) = construct_udp_response_frames(
-                                guest_dst,
-                                guest_src,
-                                &recv_buf[..received],
-                                gateway_mac,
-                                guest_mac,
-                                mtu,
-                            ) {
-                                for frame in frames {
-                                    if !shared.push_rx_frame_and_wake(frame) {
-                                        tracing::debug!(
-                                            "SOCKS5 UDP relay response dropped because rx_ring is full"
-                                        );
-                                        break;
+                ready = association.readable() => {
+                    ready?;
+                    let mut recv_buf = recv_pool.acquire();
+                    let recv_result = loop {
+                        match association.try_recv_from(&mut recv_buf).await {
+                            Ok((received, sources)) if sources.contains(&host_dst) => {
+                                if let Some(frames) = construct_udp_response_frames(
+                                    guest_dst,
+                                    guest_src,
+                                    &recv_buf[..received],
+                                    gateway_mac,
+                                    guest_mac,
+                                    mtu,
+                                ) {
+                                    for frame in frames {
+                                        if !shared.push_rx_frame_and_wake(frame) {
+                                            tracing::debug!(
+                                                "SOCKS5 UDP relay response dropped because rx_ring is full"
+                                            );
+                                            break;
+                                        }
                                     }
                                 }
                             }
+                            Ok((_, sources)) => {
+                                tracing::debug!(
+                                    expected = %host_dst,
+                                    actual = ?sources,
+                                    "SOCKS5 UDP relay dropped a response from an unexpected endpoint",
+                                );
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(()),
+                            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                                tracing::debug!(
+                                    error = %e,
+                                    "SOCKS5 UDP relay dropped a malformed response",
+                                );
+                            }
+                            Err(e) => break Err(e),
                         }
-                        Ok((_, sources)) => {
-                            tracing::debug!(
-                                expected = %host_dst,
-                                actual = ?sources,
-                                "SOCKS5 UDP relay dropped a response from an unexpected endpoint",
-                            );
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                            tracing::debug!(
-                                error = %e,
-                                "SOCKS5 UDP relay dropped a malformed response",
-                            );
-                        }
-                        Err(e) => {
-                            tracing::debug!(error = %e, "SOCKS5 UDP relay receive failed");
-                            break;
-                        }
+                    };
+                    recv_pool.release(recv_buf);
+                    if let Err(e) = recv_result {
+                        tracing::debug!(error = %e, "SOCKS5 UDP relay receive failed");
+                        break;
                     }
                 }
 
@@ -1596,6 +1662,202 @@ mod tests {
             Instant::now() - SESSION_TIMEOUT - Duration::from_secs(1);
         assert!(relay.ensure_session(key, key.0, key.1, key.1));
         assert_eq!(relay.shared.outbound_udp_evicted(), 3);
+    }
+
+    #[test]
+    fn recv_buffer_pool_bounds_idle_buffers_and_ignores_wrong_size() {
+        let pool = UdpRecvBufferPool::new();
+        assert_eq!(pool.pooled_count(), 0);
+
+        let extra = MAX_POOLED_RECV_BUFFERS + 10;
+        let buffers: Vec<Vec<u8>> = (0..extra).map(|_| pool.acquire()).collect();
+        assert!(buffers.iter().all(|buf| buf.len() == RECV_BUF_SIZE));
+
+        for buf in buffers {
+            pool.release(buf);
+        }
+        assert_eq!(pool.pooled_count(), MAX_POOLED_RECV_BUFFERS);
+
+        // Misaligned or resized buffers are dropped rather than pooled.
+        pool.release(vec![0u8; 128]);
+        assert_eq!(pool.pooled_count(), MAX_POOLED_RECV_BUFFERS);
+    }
+
+    #[tokio::test]
+    async fn direct_udp_sessions_share_bounded_recv_pool_and_deliver_all_replies() {
+        let echo_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = echo_server.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            for _ in 0..(MAX_POOLED_RECV_BUFFERS + 16) {
+                let (n, peer) = echo_server.recv_from(&mut buf).await.unwrap();
+                echo_server.send_to(&buf[..n], peer).await.unwrap();
+            }
+        });
+
+        let shared = Arc::new(SharedState::new(128));
+        let mut relay = UdpRelay::new(
+            Arc::clone(&shared),
+            [2, 0, 0, 0, 0, 1],
+            [2, 0, 0, 0, 0, 2],
+            1500,
+            tokio::runtime::Handle::current(),
+            None,
+        );
+
+        let session_count = MAX_POOLED_RECV_BUFFERS + 16;
+        for i in 0..session_count {
+            let src = SocketAddr::from(([127, 0, 0, 1], 20_000 + i as u16));
+            assert!(relay.ensure_session((src, server_addr), src, server_addr, server_addr));
+        }
+
+        // Idle sessions retain zero pooled receive buffers before receiving any reply.
+        assert_eq!(relay.recv_pool.pooled_count(), 0);
+
+        for i in 0..session_count {
+            let src = SocketAddr::from(([127, 0, 0, 1], 20_000 + i as u16));
+            let payload = format!("direct-{i}");
+            let frame = build_ipv4_udp_frame_for_test(src, server_addr, payload.as_bytes());
+            relay.relay_outbound(&frame, src, server_addr, server_addr);
+        }
+
+        let mut received = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while received < session_count && Instant::now() < deadline {
+            while shared.rx_ring.pop().is_some() {
+                received += 1;
+            }
+            if received < session_count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        assert_eq!(received, session_count);
+        assert!(relay.recv_pool.pooled_count() <= MAX_POOLED_RECV_BUFFERS);
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_sessions_share_bounded_recv_pool_and_deliver_all_replies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let session_count = MAX_POOLED_RECV_BUFFERS + 16;
+        let relay_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_addr = relay_socket.local_addr().unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..session_count {
+                let (n, peer) = relay_socket.recv_from(&mut buf).await.unwrap();
+                relay_socket.send_to(&buf[..n], peer).await.unwrap();
+            }
+        });
+        let tcp_task = tokio::spawn(async move {
+            let SocketAddr::V4(v4_relay) = relay_addr else {
+                unreachable!()
+            };
+            for _ in 0..session_count {
+                let (mut control, _) = proxy_listener.accept().await.unwrap();
+                let mut greeting = [0u8; 3];
+                control.read_exact(&mut greeting).await.unwrap();
+                control.write_all(&[0x05, 0x00]).await.unwrap();
+
+                let mut req = [0u8; 10];
+                control.read_exact(&mut req).await.unwrap();
+                let mut resp = vec![0x05, 0x00, 0x00, 0x01];
+                resp.extend_from_slice(&v4_relay.ip().octets());
+                resp.extend_from_slice(&v4_relay.port().to_be_bytes());
+                control.write_all(&resp).await.unwrap();
+                // Keep control connection open until client drops it.
+                tokio::spawn(async move {
+                    let mut sink = [0u8; 16];
+                    let _ = control.read(&mut sink).await;
+                });
+            }
+        });
+
+        let target: SocketAddr = "198.51.100.10:5353".parse().unwrap();
+        let proxy = Arc::new(ResolvedOutboundProxy::Socks5 {
+            address: proxy_addr,
+            credentials: None,
+        });
+        let shared = Arc::new(SharedState::new(128));
+        let mut relay = UdpRelay::new(
+            Arc::clone(&shared),
+            [2, 0, 0, 0, 0, 1],
+            [2, 0, 0, 0, 0, 2],
+            1500,
+            tokio::runtime::Handle::current(),
+            Some(proxy),
+        );
+
+        for i in 0..session_count {
+            let src = SocketAddr::from(([127, 0, 0, 1], 21_000 + i as u16));
+            let payload = format!("socks5-{i}");
+            let frame = build_ipv4_udp_frame_for_test(src, target, payload.as_bytes());
+            relay.relay_outbound(&frame, src, target, target);
+        }
+
+        let mut received = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while received < session_count && Instant::now() < deadline {
+            while shared.rx_ring.pop().is_some() {
+                received += 1;
+            }
+            if received < session_count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        assert_eq!(received, session_count);
+        assert!(relay.recv_pool.pooled_count() <= MAX_POOLED_RECV_BUFFERS);
+
+        drop(relay);
+        udp_task.await.unwrap();
+        tcp_task.await.unwrap();
+    }
+
+    fn build_ipv4_udp_frame_for_test(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Vec<u8> {
+        let (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) = (src.ip(), dst.ip()) else {
+            panic!("test helper expects IPv4 addresses");
+        };
+        let udp_len = UDP_HDR_LEN + payload.len();
+        let ip_total_len = IPV4_HDR_LEN + udp_len;
+        let mut frame = vec![0u8; ETH_HDR_LEN + ip_total_len];
+
+        {
+            let mut eth = EthernetFrame::new_unchecked(&mut frame);
+            eth.set_dst_addr(EthernetAddress([2, 0, 0, 0, 0, 1]));
+            eth.set_src_addr(EthernetAddress([2, 0, 0, 0, 0, 2]));
+            eth.set_ethertype(EthernetProtocol::Ipv4);
+        }
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut frame[ETH_HDR_LEN..]);
+            ip.set_version(4);
+            ip.set_header_len(IPV4_HDR_LEN as u8);
+            ip.set_total_len(ip_total_len as u16);
+            ip.clear_flags();
+            ip.set_hop_limit(64);
+            ip.set_next_header(IpProtocol::Udp);
+            ip.set_src_addr(src_ip);
+            ip.set_dst_addr(dst_ip);
+            ip.fill_checksum();
+        }
+        {
+            let mut udp = UdpPacket::new_unchecked(&mut frame[ETH_HDR_LEN + IPV4_HDR_LEN..]);
+            udp.set_src_port(src.port());
+            udp.set_dst_port(dst.port());
+            udp.set_len(udp_len as u16);
+            udp.payload_mut().copy_from_slice(payload);
+            udp.fill_checksum(
+                &smoltcp::wire::IpAddress::Ipv4(src_ip),
+                &smoltcp::wire::IpAddress::Ipv4(dst_ip),
+            );
+        }
+
+        frame
     }
 
     #[test]
