@@ -288,6 +288,12 @@ impl ErofsReader {
         read_exact_at(&self.file, offset, &mut buf)?;
 
         let i_format = u16::from_le_bytes([buf[0], buf[1]]);
+        if i_format & 0x01 == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "compact 32-byte EROFS inodes are not supported",
+            ));
+        }
         let i_xattr_icount = u16::from_le_bytes([buf[2], buf[3]]);
         let mode = u16::from_le_bytes([buf[4], buf[5]]);
         let size = u64::from_le_bytes([
@@ -554,7 +560,10 @@ impl ErofsReader {
         match inode.data_layout {
             EROFS_INODE_FLAT_PLAIN => {
                 if inode.startblk_lo == EROFS_NULL_ADDR {
-                    return Ok(Vec::new());
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "non-empty flat-plain inode has null block address",
+                    ));
                 }
                 let data_offset = (inode.startblk_lo as u64) * (EROFS_BLKSIZ as u64);
                 let mut data = vec![0u8; size];
@@ -567,7 +576,13 @@ impl ErofsReader {
                 let mut data = Vec::with_capacity(size);
 
                 // Read full blocks from data area.
-                if full_blocks > 0 && inode.startblk_lo != EROFS_NULL_ADDR {
+                if full_blocks > 0 {
+                    if inode.startblk_lo == EROFS_NULL_ADDR {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "multi-block inline inode has null block address",
+                        ));
+                    }
                     let data_offset = (inode.startblk_lo as u64) * (EROFS_BLKSIZ as u64);
                     let mut block_data = vec![0u8; full_blocks * blksiz];
                     read_exact_at(&self.file, data_offset, &mut block_data)?;
@@ -696,7 +711,10 @@ impl ErofsReader {
         match inode.data_layout {
             EROFS_INODE_FLAT_PLAIN => {
                 if inode.startblk_lo == EROFS_NULL_ADDR {
-                    Ok(Vec::new())
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "non-empty flat-plain inode has null block address",
+                    ))
                 } else {
                     Ok(vec![((inode.startblk_lo as u64) * blksiz, size)])
                 }
@@ -705,7 +723,13 @@ impl ErofsReader {
                 let full_blocks = size / blksiz;
                 let tail_size = size % blksiz;
                 let mut segments = Vec::new();
-                if full_blocks > 0 && inode.startblk_lo != EROFS_NULL_ADDR {
+                if full_blocks > 0 {
+                    if inode.startblk_lo == EROFS_NULL_ADDR {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "multi-block inline inode has null block address",
+                        ));
+                    }
                     segments.push(((inode.startblk_lo as u64) * blksiz, full_blocks * blksiz));
                 }
                 if tail_size > 0 {
@@ -859,13 +883,19 @@ impl Read for ErofsFileDataReader {
                 continue;
             }
 
-            let remaining = (len - self.segment_offset) as usize;
-            let to_read = remaining.min(buf.len());
+            let remaining = len - self.segment_offset;
+            let to_read = remaining.min(buf.len() as u64) as usize;
             let read = read_at_file(
                 &self.file,
                 &mut buf[..to_read],
                 offset + self.segment_offset,
             )?;
+            if read == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading EROFS file data",
+                ));
+            }
             self.segment_offset += read as u64;
             return Ok(read);
         }
@@ -1075,11 +1105,15 @@ pub fn entry_info_from_erofs(image_path: &Path, file_path: &str) -> io::Result<E
 
 #[cfg(test)]
 mod tests {
-    use std::{fs::File, io, path::PathBuf};
+    use std::{
+        fs::File,
+        io::{self, Read},
+        path::PathBuf,
+    };
 
     use tempfile::tempdir;
 
-    use super::ErofsReader;
+    use super::{EROFS_BLKSIZ, EROFS_INODE_FLAT_INLINE, EROFS_NULL_ADDR, ErofsReader};
     use crate::{
         erofs::write_erofs,
         path_bytes::path_bytes,
@@ -1202,5 +1236,137 @@ mod tests {
         assert_eq!(alpha.size, b"shared".len() as u64);
         assert_eq!(reader.read_file("/alpha").expect("read alpha"), b"shared");
         assert_eq!(reader.read_file("/beta").expect("read beta"), b"shared");
+    }
+
+    #[test]
+    fn flat_plain_non_empty_file_with_null_block_address_fails() {
+        let mut tree = FileTree::new();
+        tree.insert(b"file.txt", make_regular_file(b"hello world"))
+            .expect("insert file");
+
+        let output_dir = tempdir().expect("tempdir");
+        let output = output_dir.path().join("null-plain.erofs");
+        write_erofs(&tree, &output).expect("write erofs");
+
+        let mut reader = ErofsReader::new(File::open(&output).expect("open")).expect("reader");
+        let inode = reader.lookup_path("/file.txt").expect("lookup");
+        let inode_offset = reader.inode_offset(inode.nid);
+        let nid = inode.nid;
+        drop(reader);
+
+        let mut bytes = std::fs::read(&output).expect("read image");
+        bytes[inode_offset as usize + 16..inode_offset as usize + 20]
+            .copy_from_slice(&EROFS_NULL_ADDR.to_le_bytes());
+        std::fs::write(&output, &bytes).expect("write patched image");
+
+        let mut reader = ErofsReader::new(File::open(&output).expect("reopen")).expect("reader");
+        let err = reader
+            .read_file("/file.txt")
+            .expect_err("non-empty flat-plain file with null block address must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let Err(err) = reader.file_data_reader(nid) else {
+            panic!("file_data_reader for non-empty flat-plain inode with null block must fail");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn flat_inline_multi_block_file_with_null_block_address_fails() {
+        let mut tree = FileTree::new();
+        // 5000 bytes ensures the image is larger than 5000 bytes so checked_inode_data_len passes.
+        tree.insert(b"big.bin", make_regular_file(&vec![b'a'; 5000]))
+            .expect("insert file");
+
+        let output_dir = tempdir().expect("tempdir");
+        let output = output_dir.path().join("null-inline.erofs");
+        write_erofs(&tree, &output).expect("write erofs");
+
+        let mut reader = ErofsReader::new(File::open(&output).expect("open")).expect("reader");
+        let inode = reader.lookup_path("/big.bin").expect("lookup");
+        let inode_offset = reader.inode_offset(inode.nid);
+        let nid = inode.nid;
+        drop(reader);
+
+        let mut bytes = std::fs::read(&output).expect("read image");
+        // Switch inode to FLAT_INLINE (layout = 2 -> i_format = 1 | (2 << 1) = 5)
+        // with startblk_lo = EROFS_NULL_ADDR.
+        let i_format: u16 = 1 | ((EROFS_INODE_FLAT_INLINE as u16) << 1);
+        bytes[inode_offset as usize..inode_offset as usize + 2]
+            .copy_from_slice(&i_format.to_le_bytes());
+        bytes[inode_offset as usize + 16..inode_offset as usize + 20]
+            .copy_from_slice(&EROFS_NULL_ADDR.to_le_bytes());
+        std::fs::write(&output, &bytes).expect("write patched image");
+
+        let mut reader = ErofsReader::new(File::open(&output).expect("reopen")).expect("reader");
+        let err = reader
+            .read_file("/big.bin")
+            .expect_err("multi-block inline file with null block address must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let Err(err) = reader.file_data_reader(nid) else {
+            panic!("file_data_reader for multi-block inline inode with null block must fail");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn file_data_reader_returns_unexpected_eof_on_truncated_image() {
+        let mut tree = FileTree::new();
+        let payload = vec![b'z'; 8192];
+        tree.insert(b"data.bin", make_regular_file(&payload))
+            .expect("insert file");
+
+        let output_dir = tempdir().expect("tempdir");
+        let output = output_dir.path().join("truncated.erofs");
+        write_erofs(&tree, &output).expect("write erofs");
+
+        let mut bytes = std::fs::read(&output).expect("read image");
+        let mut reader = ErofsReader::new(File::open(&output).expect("open")).expect("reader");
+        let inode = reader.lookup_path("/data.bin").expect("lookup");
+        let data_start = (inode.startblk_lo as usize) * (EROFS_BLKSIZ as usize);
+        let nid = inode.nid;
+        drop(reader);
+
+        // Truncate halfway through the file's data blocks while keeping metadata intact.
+        bytes.truncate(data_start + 4096 + 128);
+        std::fs::write(&output, &bytes).expect("write truncated image");
+
+        let mut reader = ErofsReader::new(File::open(&output).expect("reopen")).expect("reader");
+        let mut data_reader = reader.file_data_reader(nid).expect("data reader");
+        let mut out = Vec::new();
+        let Err(err) = data_reader.read_to_end(&mut out) else {
+            panic!("truncated file data must return UnexpectedEof instead of silent EOF");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn read_inode_rejects_compact_inode_format() {
+        let mut tree = FileTree::new();
+        tree.insert(b"file.txt", make_regular_file(b"abc"))
+            .expect("insert file");
+
+        let output_dir = tempdir().expect("tempdir");
+        let output = output_dir.path().join("compact.erofs");
+        write_erofs(&tree, &output).expect("write erofs");
+
+        let mut reader = ErofsReader::new(File::open(&output).expect("open")).expect("reader");
+        let inode = reader.lookup_path("/file.txt").expect("lookup");
+        let inode_offset = reader.inode_offset(inode.nid);
+        drop(reader);
+
+        let mut bytes = std::fs::read(&output).expect("read image");
+        // Clear version bit 0 -> 32-byte compact inode format.
+        let compact_format: u16 = 0;
+        bytes[inode_offset as usize..inode_offset as usize + 2]
+            .copy_from_slice(&compact_format.to_le_bytes());
+        std::fs::write(&output, &bytes).expect("write patched image");
+
+        let mut reader = ErofsReader::new(File::open(&output).expect("reopen")).expect("reader");
+        let Err(err) = reader.entry_metadata("/file.txt") else {
+            panic!("compact inode format must be rejected");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 }
