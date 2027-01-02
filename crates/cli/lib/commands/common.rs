@@ -3094,9 +3094,9 @@ pub(crate) fn parse_port_mapping(spec: &str) -> anyhow::Result<Vec<PublishedPort
             .split_once(':')
             .ok_or_else(|| anyhow::anyhow!("port must be in format [ADDR]:HOST:GUEST[/udp]"))?;
         let bind = bind_str
-            .parse::<IpAddr>()
+            .parse::<std::net::Ipv6Addr>()
             .map_err(|_| anyhow::anyhow!("invalid bind address: {bind_str}"))?;
-        (bind, host_str, guest_str)
+        (IpAddr::V6(bind), host_str, guest_str)
     } else {
         let parts: Vec<_> = port_part.split(':').collect();
         match parts.as_slice() {
@@ -3115,8 +3115,8 @@ pub(crate) fn parse_port_mapping(spec: &str) -> anyhow::Result<Vec<PublishedPort
         }
     };
 
-    let host = parse_published_port_range(host_str, "host")?;
-    let guest = parse_published_port_range(guest_str, "guest")?;
+    let host = parse_published_port_range(host_str, "host", true)?;
+    let guest = parse_published_port_range(guest_str, "guest", false)?;
     let host_count = u32::from(*host.end()) - u32::from(*host.start()) + 1;
     let guest_count = u32::from(*guest.end()) - u32::from(*guest.start()) + 1;
     anyhow::ensure!(
@@ -3144,9 +3144,14 @@ pub(crate) fn parse_port_mapping(spec: &str) -> anyhow::Result<Vec<PublishedPort
 fn parse_published_port_range(
     value: &str,
     side: &str,
+    allow_zero: bool,
 ) -> anyhow::Result<std::ops::RangeInclusive<u16>> {
     let parse = |port: &str| {
-        port.trim()
+        let trimmed = port.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(anyhow::anyhow!("invalid {side} port: {value}"));
+        }
+        trimmed
             .parse::<u16>()
             .map_err(|_| anyhow::anyhow!("invalid {side} port: {value}"))
     };
@@ -3161,6 +3166,10 @@ fn parse_published_port_range(
         Ok(start..=end)
     } else {
         let port = parse(value)?;
+        anyhow::ensure!(
+            allow_zero || port > 0,
+            "{side} port must be between 1 and 65535: {value}"
+        );
         Ok(port..=port)
     }
 }
@@ -6019,6 +6028,29 @@ mod tests {
             let error = parse_port_mapping(spec).unwrap_err();
             assert!(error.to_string().contains(message), "{spec}: {error}");
         }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn port_mapping_rejects_zero_guest_port_signed_ports_and_bracketed_ipv4() {
+        for (spec, message) in [
+            ("8080:0", "guest port must be between 1 and 65535"),
+            ("0:0", "guest port must be between 1 and 65535"),
+            ("[::]:8080:0/udp", "guest port must be between 1 and 65535"),
+            ("[127.0.0.1]:8080:80", "invalid bind address"),
+            ("[0.0.0.0]:8080:80/udp", "invalid bind address"),
+            ("+8080:80", "invalid host port"),
+            ("8080:+80", "invalid guest port"),
+            ("+8000-8001:80-81", "invalid host port"),
+        ] {
+            let error = parse_port_mapping(spec).unwrap_err();
+            assert!(error.to_string().contains(message), "{spec}: {error}");
+        }
+        // Ephemeral host port 0 remains valid for single-port mappings.
+        let ports = parse_port_mapping("0:8080").unwrap();
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].host_port, 0);
+        assert_eq!(ports[0].guest_port, 8080);
     }
 
     // --- parse_script_path ---
