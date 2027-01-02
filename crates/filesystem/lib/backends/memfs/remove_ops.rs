@@ -240,7 +240,7 @@ pub(crate) fn do_rename(
             parent.store(olddir, Ordering::Relaxed);
         }
 
-        // Update timestamps.
+        // Update timestamps and cross-parent directory nlink counts.
         {
             let mut meta = source_node.meta.write().unwrap();
             meta.ctime = now;
@@ -251,11 +251,23 @@ pub(crate) fn do_rename(
         }
         {
             let mut meta = old_parent.meta.write().unwrap();
+            if olddir != newdir {
+                if source_is_dir && !dest_is_dir {
+                    meta.nlink = meta.nlink.saturating_sub(1);
+                } else if !source_is_dir && dest_is_dir {
+                    meta.nlink += 1;
+                }
+            }
             meta.mtime = now;
             meta.ctime = now;
         }
         if olddir != newdir {
             let mut meta = new_parent.meta.write().unwrap();
+            if source_is_dir && !dest_is_dir {
+                meta.nlink += 1;
+            } else if !source_is_dir && dest_is_dir {
+                meta.nlink = meta.nlink.saturating_sub(1);
+            }
             meta.mtime = now;
             meta.ctime = now;
         }
