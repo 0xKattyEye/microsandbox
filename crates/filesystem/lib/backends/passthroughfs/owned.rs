@@ -6,8 +6,9 @@
 //! Windows, or vice versa. This also applies when embedded in a disk-only snapshot archive.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::RandomState},
+    fs::{self, File},
+    hash::{BuildHasher, Hasher},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -32,6 +33,14 @@ const DESCRIPTOR: &str = "directory.bin";
 const MAX_DESCRIPTOR_BYTES: usize = 64 * 1024 * 1024;
 const MAX_OBJECTS: usize = 1_000_000;
 const MAX_PATH_DEPTH: usize = 256;
+
+/// Per-operation reusable copy/hash scratch buffer size (fits in L2 cache without per-file
+/// 1 MiB `mmap`/`munmap` churn).
+const SCRATCH_BUFFER_BYTES: usize = 128 * 1024;
+
+/// Threshold below which hashing a size-matched source file before staging avoids temp-file
+/// writes and `fsync` on duplicate content on non-reflink filesystems.
+const DEDUP_HASH_FIRST_MAX_BYTES: u64 = 128 * 1024;
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -95,9 +104,43 @@ struct CheckpointState {
 pub(super) struct DirectoryCapture {
     source: PathBuf,
     destination: PathBuf,
+    files_dir: PathBuf,
     snapshot: OwnedDirectorySnapshot,
-    identities: BTreeMap<platform::FileIdentity, u64>,
+    identities: HashMap<platform::FileIdentity, u64>,
+    /// Reusable I/O + SHA-256 scratch buffer shared across every captured file.
+    scratch: Vec<u8>,
+    /// Digests already verified or published into `destination/files` during this single capture.
+    verified_payloads: HashSet<String>,
+    /// Logical byte lengths of payloads already sealed during this single capture.
+    sealed_sizes: HashSet<u64>,
+    /// Tracks whether the destination filesystem supports CoW file cloning.
+    reflink_supported: bool,
+    /// Per-capture monotonic staging file sequence seeded with process/capture entropy.
+    staging_seq: u64,
     published: bool,
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -190,11 +233,18 @@ impl OwnedDirectorySnapshot {
             .take(MAX_DESCRIPTOR_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         let snapshot = Self::from_descriptor_bytes(&bytes)?;
-        for payload in snapshot.payloads() {
-            verify_payload(
-                &generation_dir.join("files").join(&payload.digest),
-                &payload,
-            )?;
+        let mut scratch = vec![0u8; SCRATCH_BUFFER_BYTES];
+        let mut seen_digests = HashSet::with_capacity(snapshot.objects.len());
+        for object in &snapshot.objects {
+            if let ObjectKind::File(payload) = &object.kind
+                && seen_digests.insert(payload.digest.as_str())
+            {
+                platform::verify_payload_with_buf(
+                    &generation_dir.join("files").join(&payload.digest),
+                    payload,
+                    &mut scratch,
+                )?;
+            }
         }
         Ok(snapshot)
     }
@@ -252,15 +302,15 @@ impl OwnedDirectorySnapshot {
 
     /// Sorted, deduplicated file payload inventory, including detached execution objects.
     pub fn payloads(&self) -> Vec<OwnedDirectoryPayload> {
-        self.objects
+        let unique: BTreeMap<&str, &OwnedDirectoryPayload> = self
+            .objects
             .iter()
             .filter_map(|object| match &object.kind {
-                ObjectKind::File(payload) => Some((payload.digest.clone(), payload.clone())),
+                ObjectKind::File(payload) => Some((payload.digest.as_str(), payload)),
                 _ => None,
             })
-            .collect::<BTreeMap<_, _>>()
-            .into_values()
-            .collect()
+            .collect();
+        unique.into_values().cloned().collect()
     }
 
     /// Create an independent visible namespace at a previously absent destination.
@@ -279,27 +329,52 @@ impl OwnedDirectorySnapshot {
             .tempdir_in(parent)?;
         let root = stage.path().join("data");
         fs::create_dir(&root)?;
-        let mut materialized = BTreeMap::<u64, PathBuf>::new();
-        for entry in &self.entries {
-            let path = join_components(&root, &entry.components)?;
-            if entry.components.is_empty() {
-                materialized.insert(entry.object, path);
+
+        let parents = self.validate_with_parents()?;
+        let mut scratch = vec![0u8; SCRATCH_BUFFER_BYTES];
+        let mut reflink_supported = true;
+        let mut materialized_paths: Vec<PathBuf> = Vec::with_capacity(self.entries.len());
+        let files_dir = generation_dir.join("files");
+        let mut object_first_entry: Vec<Option<usize>> = vec![None; self.objects.len()];
+
+        for (entry_idx, entry) in self.entries.iter().enumerate() {
+            let path = if entry.components.is_empty() {
+                object_first_entry[entry.object as usize] = Some(entry_idx);
+                materialized_paths.push(root.clone());
                 continue;
-            }
-            if let Some(existing) = materialized.get(&entry.object) {
-                // Only internal aliases share an inode; payload files themselves never do.
-                platform::hardlink(existing, &path)?;
             } else {
-                self.materialize_object_at(generation_dir, entry.object, &path, &root)?;
-                materialized.insert(entry.object, path);
+                let parent_path = &materialized_paths[parents[entry_idx]];
+                let leaf = &entry.components[entry.components.len() - 1];
+                join_leaf(parent_path, leaf)?
+            };
+
+            if let Some(existing_idx) = object_first_entry[entry.object as usize] {
+                // Only internal aliases share an inode; payload files themselves never do.
+                platform::hardlink(&materialized_paths[existing_idx], &path)?;
+            } else {
+                self.materialize_object_at(
+                    &files_dir,
+                    entry.object,
+                    &path,
+                    &root,
+                    &mut scratch,
+                    &mut reflink_supported,
+                )?;
+                object_first_entry[entry.object as usize] = Some(entry_idx);
             }
+            materialized_paths.push(path);
         }
+
         // Metadata is applied after children so restrictive directory modes do not obstruct
         // construction and restored modification times are not overwritten by insertion.
-        for entry in self.entries.iter().rev() {
-            let path = join_components(&root, &entry.components)?;
-            platform::apply_metadata(&root, &path, &self.object(entry.object)?.metadata)?;
+        for (entry_idx, entry) in self.entries.iter().enumerate().rev() {
+            platform::apply_metadata(
+                &root,
+                &materialized_paths[entry_idx],
+                &self.objects[entry.object as usize].metadata,
+            )?;
         }
+
         if child_root.try_exists()? {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -336,26 +411,41 @@ impl OwnedDirectorySnapshot {
         let root = destination
             .parent()
             .ok_or_else(|| invalid("owned object has no parent"))?;
-        self.materialize_object_at(generation_dir, id, destination, root)
+        let mut scratch = vec![0u8; SCRATCH_BUFFER_BYTES];
+        let mut reflink_supported = true;
+        let files_dir = generation_dir.join("files");
+        self.materialize_object_at(
+            &files_dir,
+            id,
+            destination,
+            root,
+            &mut scratch,
+            &mut reflink_supported,
+        )
     }
 
     fn materialize_object_at(
         &self,
-        generation_dir: &Path,
+        files_dir: &Path,
         id: u64,
         destination: &Path,
         metadata_root: &Path,
+        scratch: &mut [u8],
+        reflink_supported: &mut bool,
     ) -> io::Result<()> {
         let object = self.object(id)?;
         match &object.kind {
             ObjectKind::Directory => fs::create_dir(destination)?,
             ObjectKind::Symlink(target) => platform::symlink(target, destination)?,
             ObjectKind::File(payload) => {
-                let source = generation_dir.join("files").join(&payload.digest);
-                verify_payload(&source, payload)?;
-                microsandbox_utils::copy::fast_copy(&source, destination)?;
-                platform::clear_payload_metadata(destination)?;
-                verify_payload(destination, payload)?;
+                let source = files_dir.join(&payload.digest);
+                platform::copy_and_verify(
+                    &source,
+                    destination,
+                    payload,
+                    scratch,
+                    reflink_supported,
+                )?;
             }
         }
         platform::apply_metadata(metadata_root, destination, &object.metadata)?;
@@ -363,6 +453,11 @@ impl OwnedDirectorySnapshot {
     }
 
     fn validate(&self) -> io::Result<()> {
+        let _ = self.validate_with_parents()?;
+        Ok(())
+    }
+
+    fn validate_with_parents(&self) -> io::Result<Vec<usize>> {
         if self.schema != SCHEMA
             || self.platform != capture_platform()
             || self.entries.is_empty()
@@ -371,35 +466,83 @@ impl OwnedDirectorySnapshot {
         {
             return Err(invalid("invalid owned directory schema or inventory size"));
         }
-        let mut paths = BTreeMap::new();
-        let mut aliases = BTreeSet::new();
+        // Entries are validated in parent-before-child order. Keying a flat arena by
+        // `(parent_node, component_slice)` validates arbitrary path depth without cloning
+        // component `Vec`s, while a DFS prefix chain resolves consecutive descendants in O(1)
+        // hash lookups.
+        let entry_count = self.entries.len();
+        let mut parents: Vec<usize> = Vec::with_capacity(entry_count);
+        let mut arena_children: HashMap<(usize, &[u8]), usize> =
+            HashMap::with_capacity(entry_count);
+        let mut arena_component: Vec<&[u8]> = Vec::with_capacity(entry_count);
+        let mut arena_is_dir: Vec<bool> = Vec::with_capacity(entry_count);
+        let mut seen_objects = HashSet::with_capacity(self.objects.len());
+        let mut last_chain: Vec<usize> = Vec::with_capacity(16);
+        let mut fallback_chain: Vec<usize> = Vec::with_capacity(16);
+
         for (index, entry) in self.entries.iter().enumerate() {
             validate_components(&entry.components)?;
             let object = self.object(entry.object)?;
+            let is_dir = matches!(object.kind, ObjectKind::Directory);
             if index == 0 {
-                if !entry.components.is_empty() || !matches!(object.kind, ObjectKind::Directory) {
+                if !entry.components.is_empty() || !is_dir {
                     return Err(invalid(
                         "owned namespace must start with its directory root",
                     ));
                 }
-            } else {
-                let mut parent = entry.components.clone();
-                if parent.pop().is_none()
-                    || !paths.get(&parent).is_some_and(|id| {
-                        self.object(*id)
-                            .is_ok_and(|object| matches!(object.kind, ObjectKind::Directory))
-                    })
-                {
-                    return Err(invalid(
-                        "owned namespace parent is missing or not a directory",
-                    ));
-                }
+                parents.push(0);
+                arena_component.push(&[]);
+                arena_is_dir.push(true);
+                seen_objects.insert(entry.object);
+                continue;
             }
-            if paths
-                .insert(entry.components.clone(), entry.object)
-                .is_some()
-                || (!aliases.insert(entry.object) && matches!(object.kind, ObjectKind::Directory))
+            let Some((leaf, parent_components)) = entry.components.split_last() else {
+                return Err(invalid(
+                    "owned namespace parent is missing or not a directory",
+                ));
+            };
+            let parent_depth = parent_components.len();
+            let parent_node = if parent_depth == 0 {
+                0
+            } else if parent_depth <= last_chain.len()
+                && (0..parent_depth)
+                    .all(|k| arena_component[last_chain[k]] == parent_components[k].as_slice())
             {
+                last_chain[parent_depth - 1]
+            } else {
+                fallback_chain.clear();
+                let mut cur = 0;
+                for part in parent_components {
+                    let Some(&next) = arena_children.get(&(cur, part.as_slice())) else {
+                        return Err(invalid(
+                            "owned namespace parent is missing or not a directory",
+                        ));
+                    };
+                    fallback_chain.push(next);
+                    cur = next;
+                }
+                std::mem::swap(&mut last_chain, &mut fallback_chain);
+                cur
+            };
+            if !arena_is_dir[parent_node] {
+                return Err(invalid(
+                    "owned namespace parent is missing or not a directory",
+                ));
+            }
+            if arena_children
+                .insert((parent_node, leaf.as_slice()), index)
+                .is_some()
+            {
+                return Err(invalid(
+                    "duplicate owned path or unsupported directory alias",
+                ));
+            }
+            parents.push(parent_node);
+            arena_component.push(leaf.as_slice());
+            arena_is_dir.push(is_dir);
+            last_chain.truncate(parent_depth);
+            last_chain.push(index);
+            if !seen_objects.insert(entry.object) && is_dir {
                 return Err(invalid(
                     "duplicate owned path or unsupported directory alias",
                 ));
@@ -422,7 +565,7 @@ impl OwnedDirectorySnapshot {
                 return Err(invalid("invalid owned symlink target"));
             }
         }
-        Ok(())
+        Ok(parents)
     }
 }
 
@@ -440,38 +583,48 @@ impl DirectoryCapture {
             ));
         }
         microsandbox_utils::private_file::create_private_directory(destination)?;
+        let files_dir = destination.join("files");
+        microsandbox_utils::private_file::create_private_directory(&files_dir)?;
+        let staging_seed = RandomState::new().build_hasher().finish();
         let mut capture = Self {
             source: source.into(),
             destination: destination.into(),
+            files_dir,
             snapshot: OwnedDirectorySnapshot {
                 schema: SCHEMA.into(),
                 platform: capture_platform().into(),
                 entries: Vec::new(),
                 objects: Vec::new(),
             },
-            identities: BTreeMap::new(),
+            identities: HashMap::new(),
+            scratch: vec![0u8; SCRATCH_BUFFER_BYTES],
+            verified_payloads: HashSet::new(),
+            sealed_sizes: HashSet::new(),
+            reflink_supported: true,
+            staging_seq: staging_seed,
             published: false,
         };
-        microsandbox_utils::private_file::create_private_directory(&destination.join("files"))?;
-        capture.walk(source, Vec::new())?;
+        let mut path_buf = source.to_path_buf();
+        let mut components = Vec::with_capacity(16);
+        capture.walk(&mut path_buf, &mut components, None)?;
         Ok(capture)
     }
 
     pub(super) fn add_detached(&mut self, file: &File) -> io::Result<u64> {
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
+        let pinned = file.metadata()?;
+        if !pinned.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "owned checkpoint supports detached regular files only",
             ));
         }
-        let id = platform::file_identity(file, &metadata)?;
+        let id = platform::file_identity(file, &pinned)?;
         if let Some(id) = self.identities.get(&id) {
             return Ok(*id);
         }
-        let metadata = platform::file_metadata(file, &self.source, None)?;
+        let metadata = platform::file_metadata(file, &pinned, &self.source, None)?;
         let object = DirectoryObject {
-            kind: ObjectKind::File(self.seal_file(file)?),
+            kind: ObjectKind::File(self.seal_file(file, &pinned)?),
             metadata,
         };
         self.insert_object(id, object)
@@ -516,57 +669,98 @@ impl DirectoryCapture {
         platform::set_guest_metadata(&mut object.metadata, uid, gid, mode, rdev)
     }
 
-    fn walk(&mut self, path: &Path, components: Vec<Vec<u8>>) -> io::Result<()> {
-        validate_components(&components)?;
+    fn walk(
+        &mut self,
+        path: &mut PathBuf,
+        components: &mut Vec<Vec<u8>>,
+        known_type: Option<fs::FileType>,
+    ) -> io::Result<()> {
+        validate_components(components)?;
         if self.snapshot.entries.len() >= MAX_OBJECTS {
             return Err(invalid("owned directory has too many entries"));
         }
-        let metadata = fs::symlink_metadata(path)?;
-        let (identity, object) = if metadata.is_symlink() {
-            let identity = platform::symlink_identity(&metadata)?;
-            if let Some(object) = self.identities.get(&identity).copied() {
-                self.snapshot
-                    .entries
-                    .push(NamespaceEntry { components, object });
-                return Ok(());
-            }
-            (
-                Some(identity),
-                DirectoryObject {
-                    kind: ObjectKind::Symlink(platform::path_bytes(&fs::read_link(path)?)?),
-                    metadata: platform::path_metadata(&self.source, path, true)?,
-                },
-            )
-        } else {
-            let file = platform::open_nofollow(path, metadata.is_dir())?;
-            let pinned = file.metadata()?;
-            if !pinned.is_dir() && !pinned.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "owned directory contains a special host object",
-                ));
-            }
-            let identity = platform::file_identity(&file, &pinned)?;
-            // Read metadata before copying bytes: our reads can update access time.
-            let metadata = platform::file_metadata(&file, &self.source, Some(path))?;
-            if let Some(object) = self.identities.get(&identity).copied() {
-                platform::validate_alias_metadata(
-                    &self.snapshot.object(object)?.metadata,
-                    &metadata,
-                )?;
-                self.snapshot
-                    .entries
-                    .push(NamespaceEntry { components, object });
-                return Ok(());
-            }
-            let kind = if pinned.is_dir() {
-                ObjectKind::Directory
-            } else {
-                ObjectKind::File(self.seal_file(&file)?)
-            };
-            (Some(identity), DirectoryObject { kind, metadata })
+        let lstat_meta = match known_type {
+            Some(ft) if ft.is_symlink() => Some(fs::symlink_metadata(&*path)?),
+            Some(_) => None,
+            None => Some(fs::symlink_metadata(&*path)?),
         };
-        let directory = matches!(object.kind, ObjectKind::Directory);
+        let (identity, object, pinned_dir_file) =
+            if lstat_meta.as_ref().is_some_and(fs::Metadata::is_symlink) {
+                let metadata = lstat_meta.unwrap();
+                let identity = platform::symlink_identity(&metadata)?;
+                if let Some(object) = self.identities.get(&identity).copied() {
+                    self.snapshot.entries.push(NamespaceEntry {
+                        components: components.clone(),
+                        object,
+                    });
+                    return Ok(());
+                }
+                (
+                    Some(identity),
+                    DirectoryObject {
+                        kind: ObjectKind::Symlink(platform::path_bytes(&fs::read_link(&*path)?)?),
+                        metadata: platform::path_metadata(&self.source, path, true)?,
+                    },
+                    None,
+                )
+            } else {
+                let file = match known_type {
+                    Some(ft) if ft.is_dir() => platform::open_nofollow_dir(path)?,
+                    Some(ft) if ft.is_file() => platform::open_nofollow_regular(path)?,
+                    Some(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "owned directory contains a special host object",
+                        ));
+                    }
+                    None => {
+                        let metadata = lstat_meta.unwrap();
+                        if !metadata.is_dir() && !metadata.is_file() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                "owned directory contains a special host object",
+                            ));
+                        }
+                        platform::open_nofollow(path, metadata.is_dir())?
+                    }
+                };
+                let pinned = file.metadata()?;
+                if !pinned.is_dir() && !pinned.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "owned directory contains a special host object",
+                    ));
+                }
+                let identity = platform::file_identity(&file, &pinned)?;
+                // Read metadata before copying bytes: our reads can update access time.
+                let obj_metadata =
+                    platform::file_metadata(&file, &pinned, &self.source, Some(path))?;
+                if let Some(object) = self.identities.get(&identity).copied() {
+                    platform::validate_alias_metadata(
+                        &self.snapshot.object(object)?.metadata,
+                        &obj_metadata,
+                    )?;
+                    self.snapshot.entries.push(NamespaceEntry {
+                        components: components.clone(),
+                        object,
+                    });
+                    return Ok(());
+                }
+                let is_dir = pinned.is_dir();
+                let kind = if is_dir {
+                    ObjectKind::Directory
+                } else {
+                    ObjectKind::File(self.seal_file(&file, &pinned)?)
+                };
+                (
+                    Some(identity),
+                    DirectoryObject {
+                        kind,
+                        metadata: obj_metadata,
+                    },
+                    is_dir.then_some(file),
+                )
+            };
         let object = match identity {
             Some(identity) => self.insert_object(identity, object)?,
             None => {
@@ -579,19 +773,28 @@ impl DirectoryCapture {
             components: components.clone(),
             object,
         });
-        if directory {
-            let mut children = fs::read_dir(path)?
-                .map(|entry| entry.map(|entry| entry.file_name()))
-                .collect::<io::Result<Vec<_>>>()?;
-            children.sort();
-            for name in children {
+        if let Some(dir_file) = pinned_dir_file {
+            let mut children: Vec<(std::ffi::OsString, Option<fs::FileType>)> =
+                fs::read_dir(&*path)?
+                    .map(|entry| {
+                        let entry = entry?;
+                        let ft = entry.file_type().ok();
+                        Ok((entry.file_name(), ft))
+                    })
+                    .collect::<io::Result<Vec<_>>>()?;
+            children.sort_by(|left, right| left.0.cmp(&right.0));
+            for (name, ft) in children {
                 if platform::skip_entry(&name) {
                     continue;
                 }
-                let mut child = components.clone();
-                child.push(platform::path_bytes(Path::new(&name))?);
-                self.walk(&path.join(name), child)?;
+                components.push(platform::path_bytes(Path::new(&name))?);
+                path.push(&name);
+                let result = self.walk(path, components, ft);
+                path.pop();
+                components.pop();
+                result?;
             }
+            drop(dir_file);
         }
         Ok(())
     }
@@ -610,32 +813,79 @@ impl DirectoryCapture {
         Ok(id)
     }
 
-    fn seal_file(&self, file: &File) -> io::Result<OwnedDirectoryPayload> {
-        let before = platform::stamp(file)?;
-        let directory = self.destination.join("files");
-        let staging = tempfile::Builder::new()
-            .prefix(".file-")
-            .tempdir_in(&directory)?;
-        let path = staging.path().join("data");
-        platform::copy_detached(file, &path)?;
-        // Content deduplication must never make one object's xattrs become another object's
-        // defaults. Payload inodes contain bytes only; each object owns its separate metadata.
-        platform::clear_payload_metadata(&path)?;
-        if before != platform::stamp(file)? {
+    fn seal_file(
+        &mut self,
+        file: &File,
+        pinned: &fs::Metadata,
+    ) -> io::Result<OwnedDirectoryPayload> {
+        let before = platform::stamp_from_metadata(pinned);
+
+        // When another payload of this exact byte size was already sealed in this capture,
+        // pre-hashing from hot page cache avoids staging + fsyncing duplicate content on both
+        // reflink filesystems and small files on non-reflink filesystems. Unique-size files go
+        // straight into single-pass copy + SHA-256 without a redundant read pass.
+        let maybe_dup = self.sealed_sizes.contains(&before.2)
+            && (self.reflink_supported || before.2 <= DEDUP_HASH_FIRST_MAX_BYTES);
+
+        if maybe_dup {
+            let payload = platform::hash_file_with_buf(file, before.2, &mut self.scratch)?;
+            if before != platform::stamp(file)? {
+                return Err(invalid("owned file changed during quiesced capture"));
+            }
+            if self.verified_payloads.contains(&payload.digest) {
+                return Ok(payload);
+            }
+            // `DirectoryCapture` exclusively created `files/`, so an absent entry in
+            // `verified_payloads` guarantees the destination path does not yet exist.
+            let (tmp_path, mut guard) = self.next_staging_file();
+            let (copied, _) = platform::copy_detached_and_hash(
+                file,
+                before.2,
+                &tmp_path,
+                &mut self.scratch,
+                &mut self.reflink_supported,
+            )?;
+            if before != platform::stamp(file)? {
+                return Err(invalid("owned file changed during quiesced capture"));
+            }
+            if copied != payload || copied.bytes != before.2 {
+                return Err(invalid("owned file changed during capture"));
+            }
+            let destination = self.files_dir.join(&payload.digest);
+            fs::rename(&tmp_path, destination)?;
+            guard.disarm();
+            self.verified_payloads.insert(payload.digest.clone());
+            return Ok(payload);
+        }
+
+        // Single-pass copy + SHA-256 hash directly into a staging file in `files/`.
+        let (tmp_path, mut guard) = self.next_staging_file();
+        let (payload, _) = platform::copy_detached_and_hash(
+            file,
+            before.2,
+            &tmp_path,
+            &mut self.scratch,
+            &mut self.reflink_supported,
+        )?;
+        if before != platform::stamp(file)? || payload.bytes != before.2 {
             return Err(invalid("owned file changed during quiesced capture"));
         }
-        let payload = hash_payload(&path)?;
-        if payload.bytes != file.metadata()?.len() {
-            return Err(invalid("owned file size changed during capture"));
+        if !self.verified_payloads.contains(&payload.digest) {
+            let destination = self.files_dir.join(&payload.digest);
+            fs::rename(&tmp_path, destination)?;
+            guard.disarm();
+            self.verified_payloads.insert(payload.digest.clone());
         }
-        let destination = directory.join(&payload.digest);
-        if destination.try_exists()? {
-            verify_payload(&destination, &payload)?;
-        } else {
-            OpenOptions::new().write(true).open(&path)?.sync_all()?;
-            fs::rename(&path, destination)?;
-        }
+        self.sealed_sizes.insert(payload.bytes);
         Ok(payload)
+    }
+
+    fn next_staging_file(&mut self) -> (PathBuf, TempFileGuard) {
+        self.staging_seq = self.staging_seq.wrapping_add(1);
+        let mut path = self.files_dir.clone();
+        path.push(format!(".file-{:016x}.tmp", self.staging_seq));
+        let guard = TempFileGuard::new(path.clone());
+        (path, guard)
     }
 }
 
@@ -659,40 +909,8 @@ impl Drop for DirectoryCapture {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-fn hash_payload(path: &Path) -> io::Result<OwnedDirectoryPayload> {
-    let mut file = open_regular(path)?;
-    let bytes = file.metadata()?.len();
-    let mut digest = Sha256::new();
-    let mut buffer = vec![0; 1024 * 1024];
-    let mut total = 0_u64;
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        total = total
-            .checked_add(count as u64)
-            .ok_or_else(|| invalid("owned payload length overflow"))?;
-        digest.update(&buffer[..count]);
-    }
-    if total != bytes {
-        return Err(invalid("owned payload changed while hashing"));
-    }
-    Ok(OwnedDirectoryPayload {
-        digest: hex::encode(digest.finalize()),
-        bytes,
-    })
-}
-
 fn capture_platform() -> &'static str {
     if cfg!(windows) { "windows" } else { "unix" }
-}
-
-fn verify_payload(path: &Path, expected: &OwnedDirectoryPayload) -> io::Result<()> {
-    if hash_payload(path)? != *expected {
-        return Err(invalid("owned payload integrity differs"));
-    }
-    Ok(())
 }
 
 fn open_regular(path: &Path) -> io::Result<File> {
@@ -726,9 +944,15 @@ fn validate_components(components: &[Vec<u8>]) -> io::Result<()> {
     // Reject platform aliases (notably Win32 device names and ADS separators) while
     // admitting the descriptor, before creating any destination namespace entries.
     for component in components {
-        platform::component(component)?;
+        platform::validate_component(component)?;
     }
     Ok(())
+}
+
+fn join_leaf(parent: &Path, leaf: &[u8]) -> io::Result<PathBuf> {
+    let mut path = parent.to_path_buf();
+    path.push(platform::component(leaf)?);
+    Ok(path)
 }
 
 fn join_components(root: &Path, components: &[Vec<u8>]) -> io::Result<PathBuf> {
@@ -761,6 +985,7 @@ fn poisoned<T>(error: std::sync::PoisonError<T>) -> io::Error {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::fs::OpenOptions;
     use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 
     use super::*;
@@ -938,5 +1163,144 @@ mod tests {
                 .is_none()
         );
         assert_ne!(a.metadata().unwrap().ino(), b.metadata().unwrap().ino());
+    }
+
+    #[test]
+    fn sparse_coalescing_handles_unaligned_empty_and_large_dedup_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join("deep/a/b/c/d")).unwrap();
+
+        let cases: [(&str, Vec<u8>); 7] = [
+            ("empty.bin", Vec::new()),
+            ("tiny.bin", vec![0xAB; 13]),
+            ("unaligned_zero.bin", vec![0u8; 4097]),
+            ("boundary.bin", {
+                let mut data = vec![0u8; 128 * 1024 + 777];
+                data[4095] = 0x11;
+                data[4096] = 0x22;
+                data[128 * 1024 - 1] = 0x33;
+                data[128 * 1024] = 0x44;
+                data[128 * 1024 + 776] = 0x55;
+                data
+            }),
+            ("sparse_multi.bin", {
+                let mut data = vec![0u8; 256 * 1024];
+                data[0..64].fill(0x7A);
+                data[128 * 1024 - 32..128 * 1024 + 32].fill(0x7B);
+                data[256 * 1024 - 64..256 * 1024].fill(0x7C);
+                data
+            }),
+            ("all_zero_large.bin", vec![0u8; 256 * 1024]),
+            ("deep/a/b/c/d/leaf.bin", vec![0x5C; 200_000]),
+        ];
+
+        for (rel, data) in &cases {
+            fs::write(source.join(rel), data).unwrap();
+        }
+        // Duplicate of a >128 KiB file exercises the non-maybe_dup staging dedup path too.
+        fs::write(source.join("leaf_dup.bin"), vec![0x5C; 200_000]).unwrap();
+
+        let generation = temp.path().join("generation");
+        let snap = OwnedDirectorySnapshot::capture(&source, &generation).unwrap();
+        // 200_000-byte leaf and leaf_dup share one sealed payload.
+        assert_eq!(snap.payloads().len(), cases.len());
+
+        fs::remove_dir_all(&source).unwrap();
+        let reopened = OwnedDirectorySnapshot::open(&generation).unwrap();
+        let child = temp.path().join("child");
+        reopened.materialize(&generation, &child).unwrap();
+
+        for (rel, expected) in &cases {
+            assert_eq!(fs::read(child.join(rel)).unwrap(), *expected, "case {rel}");
+        }
+        assert_eq!(
+            fs::read(child.join("leaf_dup.bin")).unwrap(),
+            vec![0x5C; 200_000]
+        );
+
+        // Mutating one materialized copy must not affect its sibling copy.
+        OpenOptions::new()
+            .write(true)
+            .open(child.join("leaf_dup.bin"))
+            .unwrap()
+            .write_all_at(b"Z", 0)
+            .unwrap();
+        assert_eq!(
+            fs::read(child.join("deep/a/b/c/d/leaf.bin")).unwrap()[0],
+            0x5C
+        );
+    }
+
+    #[test]
+    fn descriptor_validation_checks_parent_before_child_and_rejects_invalid_trees() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join("a/b/c")).unwrap();
+        fs::write(source.join("a/b/c/one"), b"1").unwrap();
+        fs::write(source.join("a/two"), b"2").unwrap();
+        let generation = temp.path().join("generation");
+        let valid = OwnedDirectorySnapshot::capture(&source, &generation).unwrap();
+
+        // Reordering sibling branches (still parent-before-child: a/b after a/two) must validate cleanly.
+        let mut reordered = valid.clone();
+        let b_pos = reordered
+            .entries
+            .iter()
+            .position(|e| e.components == vec![b"a".to_vec(), b"b".to_vec()])
+            .unwrap();
+        let two_entry = reordered.entries.remove(
+            reordered
+                .entries
+                .iter()
+                .position(|e| e.components == vec![b"a".to_vec(), b"two".to_vec()])
+                .unwrap(),
+        );
+        reordered.entries.insert(b_pos, two_entry);
+        assert!(reordered.descriptor_bytes().is_ok());
+
+        // Child under a file object must be rejected.
+        let mut child_of_file = valid.clone();
+        let one_idx = child_of_file
+            .entries
+            .iter()
+            .position(|e| e.components.last().is_some_and(|c| c == b"one"))
+            .unwrap();
+        let one_obj = child_of_file.entries[one_idx].object;
+        child_of_file.entries.push(NamespaceEntry {
+            components: vec![
+                b"a".to_vec(),
+                b"b".to_vec(),
+                b"c".to_vec(),
+                b"one".to_vec(),
+                b"bad".to_vec(),
+            ],
+            object: one_obj,
+        });
+        assert!(child_of_file.descriptor_bytes().is_err());
+
+        // Duplicate sibling path must be rejected.
+        let mut dup_path = valid.clone();
+        let dup_entry = dup_path.entries[one_idx].clone();
+        dup_path.entries.push(dup_entry);
+        assert!(dup_path.descriptor_bytes().is_err());
+
+        // Missing intermediate parent must be rejected.
+        let mut orphan = valid.clone();
+        orphan.entries.push(NamespaceEntry {
+            components: vec![b"missing".to_vec(), b"child".to_vec()],
+            object: one_obj,
+        });
+        assert!(orphan.descriptor_bytes().is_err());
+
+        // Corrupted sealed payload must also fail materialize, not just open.
+        let payload = &valid.payloads()[0];
+        let sealed_path = generation.join("files").join(&payload.digest);
+        let mut corrupted = fs::read(&sealed_path).unwrap();
+        corrupted[0] ^= 0xff;
+        fs::write(&sealed_path, corrupted).unwrap();
+        let child = temp.path().join("child_fail");
+        assert!(valid.materialize(&generation, &child).is_err());
+        assert!(!child.exists());
     }
 }

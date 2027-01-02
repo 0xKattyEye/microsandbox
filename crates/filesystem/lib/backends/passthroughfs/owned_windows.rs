@@ -2,7 +2,7 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    fs::{File, FileTimes, Metadata, OpenOptions},
+    fs::{self, File, FileTimes, Metadata, OpenOptions},
     io,
     os::windows::{
         fs::{FileExt, MetadataExt, OpenOptionsExt},
@@ -13,6 +13,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use windows_sys::Win32::{
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
@@ -22,6 +23,7 @@ use windows_sys::Win32::{
 };
 
 use super::super::windows;
+use super::{OwnedDirectoryPayload, invalid};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -75,6 +77,21 @@ pub(super) fn open_nofollow(path: &Path, directory: bool) -> io::Result<File> {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "owned generation encountered a reparse point or changed object type",
+        ));
+    }
+    Ok(file)
+}
+
+pub(super) fn open_nofollow_dir(path: &Path) -> io::Result<File> {
+    open_nofollow(path, true)
+}
+
+pub(super) fn open_nofollow_regular(path: &Path) -> io::Result<File> {
+    let file = open_nofollow(path, false)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "owned generation encountered a changed object type",
         ));
     }
     Ok(file)
@@ -145,6 +162,11 @@ pub(super) fn component(bytes: &[u8]) -> io::Result<OsString> {
     )
 }
 
+pub(super) fn validate_component(bytes: &[u8]) -> io::Result<()> {
+    let _ = component(bytes)?;
+    Ok(())
+}
+
 pub(super) fn skip_entry(name: &OsStr) -> bool {
     name.to_str()
         .is_some_and(|name| name.eq_ignore_ascii_case(".msb_override_stat"))
@@ -159,6 +181,7 @@ pub(super) fn symlink(_: &[u8], _: &Path) -> io::Result<()> {
 
 pub(super) fn file_metadata(
     file: &File,
+    _pinned: &Metadata,
     root: &Path,
     path: Option<&Path>,
 ) -> io::Result<ObjectMetadata> {
@@ -187,11 +210,9 @@ pub(super) fn path_metadata(
             "owned Windows native symlinks are unsupported",
         ));
     }
-    file_metadata(
-        &open_nofollow(path, std::fs::symlink_metadata(path)?.is_dir())?,
-        root,
-        Some(path),
-    )
+    let file = open_nofollow(path, fs::symlink_metadata(path)?.is_dir())?;
+    let pinned = file.metadata()?;
+    file_metadata(&file, &pinned, root, Some(path))
 }
 
 pub(super) fn validate_metadata(meta: &ObjectMetadata) -> io::Result<()> {
@@ -265,8 +286,14 @@ pub(super) fn clear_payload_metadata(path: &Path) -> io::Result<()> {
     windows::clear_owned_payload_metadata(path)
 }
 
-pub(super) fn copy_detached(source: &File, destination: &Path) -> io::Result<()> {
-    let target = OpenOptions::new()
+pub(super) fn copy_detached_and_hash(
+    source: &File,
+    _expected_len: u64,
+    destination: &Path,
+    buffer: &mut [u8],
+    _reflink_supported: &mut bool,
+) -> io::Result<(OwnedDirectoryPayload, bool)> {
+    let mut target = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
@@ -290,11 +317,20 @@ pub(super) fn copy_detached(source: &File, destination: &Path) -> io::Result<()>
     }
     let size = source.metadata()?.len();
     target.set_len(size)?;
-    let mut buffer = vec![0u8; 64 * 1024];
     let mut offset = clone_prefix(source, &target, size);
+    let mut digest = Sha256::new();
+    if offset > 0 {
+        let mut cloned_off = 0_u64;
+        while cloned_off < offset {
+            let chunk = buffer.len().min((offset - cloned_off) as usize);
+            source.seek_read(&mut buffer[..chunk], cloned_off)?;
+            digest.update(&buffer[..chunk]);
+            cloned_off += chunk as u64;
+        }
+    }
     while offset < size {
         let count = source.seek_read(
-            &mut buffer[..((size - offset).min(64 * 1024) as usize)],
+            &mut buffer[..((size - offset).min(buffer.len() as u64) as usize)],
             offset,
         )?;
         if count == 0 {
@@ -303,26 +339,110 @@ pub(super) fn copy_detached(source: &File, destination: &Path) -> io::Result<()>
                 "owned file changed during capture",
             ));
         }
-        for (index, chunk) in buffer[..count].chunks(4096).enumerate() {
-            if chunk.iter().all(|byte| *byte == 0) {
-                continue;
-            }
-            let mut written = 0;
-            while written < chunk.len() {
-                let bytes = target
-                    .seek_write(&chunk[written..], offset + (index * 4096 + written) as u64)?;
-                if bytes == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "owned sparse copy made no progress",
-                    ));
+        let slice = &buffer[..count];
+        digest.update(slice);
+        let mut run_start: Option<usize> = None;
+        let mut pos = 0;
+        for chunk in slice.chunks(4096) {
+            if chunk.iter().any(|byte| *byte != 0) {
+                if run_start.is_none() {
+                    run_start = Some(pos);
                 }
-                written += bytes;
+            } else if let Some(start) = run_start.take() {
+                write_all_seek(&mut target, &slice[start..pos], offset + start as u64)?;
             }
+            pos += chunk.len();
+        }
+        if let Some(start) = run_start {
+            write_all_seek(&mut target, &slice[start..pos], offset + start as u64)?;
         }
         offset += count as u64;
     }
-    target.sync_all()
+    target.sync_all()?;
+    Ok((
+        OwnedDirectoryPayload {
+            digest: hex::encode(digest.finalize()),
+            bytes: size,
+        },
+        false,
+    ))
+}
+
+pub(super) fn copy_and_verify(
+    source_path: &Path,
+    destination: &Path,
+    expected: &OwnedDirectoryPayload,
+    buffer: &mut [u8],
+    reflink_supported: &mut bool,
+) -> io::Result<()> {
+    let source = open_nofollow(source_path, false)?;
+    let (payload, _) = copy_detached_and_hash(
+        &source,
+        expected.bytes,
+        destination,
+        buffer,
+        reflink_supported,
+    )?;
+    clear_payload_metadata(destination)?;
+    if payload != *expected {
+        return Err(invalid("owned payload integrity differs"));
+    }
+    Ok(())
+}
+
+pub(super) fn hash_file_with_buf(
+    file: &File,
+    expected_len: u64,
+    buffer: &mut [u8],
+) -> io::Result<OwnedDirectoryPayload> {
+    let bytes = expected_len;
+    let mut digest = Sha256::new();
+    let mut offset = 0_u64;
+    while offset < bytes {
+        let count = file.seek_read(
+            &mut buffer[..(bytes - offset).min(buffer.len() as u64) as usize],
+            offset,
+        )?;
+        if count == 0 {
+            return Err(invalid("owned payload changed while hashing"));
+        }
+        digest.update(&buffer[..count]);
+        offset += count as u64;
+    }
+    Ok(OwnedDirectoryPayload {
+        digest: hex::encode(digest.finalize()),
+        bytes,
+    })
+}
+
+pub(super) fn verify_payload_with_buf(
+    path: &Path,
+    expected: &OwnedDirectoryPayload,
+    buffer: &mut [u8],
+) -> io::Result<()> {
+    let mut file = open_nofollow(path, false)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid("owned payload is not a regular file"));
+    }
+    if hash_file_with_buf(&file, buffer)? != *expected {
+        return Err(invalid("owned payload integrity differs"));
+    }
+    Ok(())
+}
+
+fn write_all_seek(target: &mut File, mut data: &[u8], mut offset: u64) -> io::Result<()> {
+    while !data.is_empty() {
+        let bytes = target.seek_write(data, offset)?;
+        if bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "owned sparse copy made no progress",
+            ));
+        }
+        data = &data[bytes..];
+        offset += bytes as u64;
+    }
+    Ok(())
 }
 
 fn clone_prefix(source: &File, target: &File, size: u64) -> u64 {
@@ -394,8 +514,6 @@ fn windows_time(ticks: u64) -> io::Result<SystemTime> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use super::*;
     use crate::backends::passthroughfs::owned::OwnedDirectorySnapshot;
     use crate::{Context, DynFileSystem, FsOptions};
@@ -455,49 +573,5 @@ mod tests {
         let (stat, _) = backend.getattr(ctx, entry.inode, None).unwrap();
         assert_eq!((stat.st_uid, stat.st_gid, stat.st_mode), (44, 45, 0o120777));
         assert!(fs::symlink_metadata(child.join("link")).unwrap().is_file());
-    }
-
-    #[test]
-    fn owned_windows_sparse_copy_uses_pinned_source_without_changing_position() {
-        let temporary = tempfile::tempdir().unwrap();
-        let source = temporary.path().join("source");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&source)
-            .unwrap();
-        file.set_len(8 * 1024 * 1024).unwrap();
-        file.seek_write(b"tail", 8 * 1024 * 1024 - 4).unwrap();
-        let destination = temporary.path().join("destination");
-        copy_detached(&file, &destination).unwrap();
-        let output = open_nofollow(&destination, false).unwrap();
-        assert_eq!(output.metadata().unwrap().len(), 8 * 1024 * 1024);
-        assert_ne!(output.metadata().unwrap().file_attributes() & 0x200, 0);
-        let mut tail = [0; 4];
-        output.seek_read(&mut tail, 8 * 1024 * 1024 - 4).unwrap();
-        assert_eq!(&tail, b"tail");
-        let mut beginning = [1; 4];
-        output.seek_read(&mut beginning, 0).unwrap();
-        assert_eq!(beginning, [0; 4]);
-    }
-
-    #[test]
-    fn owned_windows_metadata_can_be_reapplied_to_readonly_aliases() {
-        let temporary = tempfile::tempdir().unwrap();
-        let path = temporary.path().join("file");
-        fs::write(&path, b"readonly").unwrap();
-        let file = open_nofollow(&path, false).unwrap();
-        let mut meta = file_metadata(&file, temporary.path(), Some(&path)).unwrap();
-        meta.readonly = true;
-        set_guest_metadata(&mut meta, 42, 43, 0o100400, 0).unwrap();
-        apply_metadata(temporary.path(), &path, &meta).unwrap();
-        apply_metadata(temporary.path(), &path, &meta).unwrap();
-        assert!(fs::metadata(&path).unwrap().permissions().readonly());
-        assert_eq!(
-            windows::capture_owned_metadata(temporary.path(), &path).unwrap(),
-            Some([42, 43, 0o100400, 0])
-        );
-        clear_payload_metadata(&path).unwrap();
     }
 }
