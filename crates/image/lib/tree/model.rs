@@ -2,11 +2,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-
-use crate::path_bytes::os_string_from_bytes;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -359,135 +357,130 @@ impl FileTree {
     }
 
     pub fn insert(&mut self, path: &[u8], node: TreeNode) -> Result<(), FileTreeError> {
-        use std::collections::btree_map::Entry;
-
-        let components = split_path(path)?;
-        if components.is_empty() {
+        let mut components = validate_path_components(path)?;
+        let Some(mut component) = components.next() else {
             return Err(FileTreeError::PathEmpty);
-        }
+        };
 
-        let (parent_components, file_name) = components.split_at(components.len() - 1);
-
-        // Traverse to the parent directory, creating missing intermediates.
-        // Uses the BTreeMap entry API to do a single lookup per component
-        // instead of contains_key + insert + get_mut (3 lookups).
+        // Traverse to the parent directory, borrowing `&OsStr` on existing intermediates
+        // so deep path inserts allocate zero OsString keys for already-present directories.
         let mut current = &mut self.root;
-        for component in parent_components {
-            let key = tree_key(component)?;
-            current = match current.entries.entry(key) {
-                Entry::Vacant(e) => {
-                    let dir = TreeNode::Directory(DirectoryNode::new(InodeMetadata::default()));
-                    match e.insert(dir) {
-                        TreeNode::Directory(d) => d,
-                        _ => unreachable!(),
-                    }
+        loop {
+            let key_ref = component_key(component)?;
+            match components.next() {
+                Some(next_component) => {
+                    current = ensure_child_dir(&mut current.entries, key_ref, component)?;
+                    component = next_component;
                 }
-                Entry::Occupied(e) => match e.into_mut() {
-                    TreeNode::Directory(d) => d,
-                    _ => {
-                        let path_str = String::from_utf8_lossy(component).into_owned();
-                        return Err(FileTreeError::NotADirectory(path_str));
+                None => {
+                    // Insert the final node. Directory-over-directory merges metadata
+                    // but keeps existing entries. Non-directory replaces non-directory.
+                    match current.entries.entry(key_ref.to_os_string()) {
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert(node);
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut e) => {
+                            match (e.get(), &node) {
+                                (TreeNode::Directory(_), TreeNode::Directory(_)) => {
+                                    if let TreeNode::Directory(existing_dir) = e.get_mut()
+                                        && let TreeNode::Directory(new_dir) = node
+                                    {
+                                        existing_dir.metadata = new_dir.metadata;
+                                        existing_dir.xattrs = new_dir.xattrs;
+                                    }
+                                }
+                                (TreeNode::Directory(_), _) => {
+                                    let path_str = String::from_utf8_lossy(component).into_owned();
+                                    return Err(FileTreeError::EntryExists(path_str));
+                                }
+                                _ => {
+                                    e.insert(node);
+                                }
+                            }
+                        }
                     }
-                },
-            };
-        }
-
-        // Insert the final node. Directory-over-directory merges metadata
-        // but keeps existing entries. Non-directory replaces non-directory.
-        let key = tree_key(file_name[0])?;
-        match current.entries.entry(key) {
-            Entry::Vacant(e) => {
-                e.insert(node);
+                    return Ok(());
+                }
             }
-            Entry::Occupied(mut e) => match (e.get(), &node) {
-                (TreeNode::Directory(_), TreeNode::Directory(_)) => {
-                    if let TreeNode::Directory(existing) = e.get_mut()
-                        && let TreeNode::Directory(new_dir) = node
-                    {
-                        existing.metadata = new_dir.metadata;
-                        existing.xattrs = new_dir.xattrs;
-                    }
-                }
-                (TreeNode::Directory(_), _) => {
-                    let path_str = String::from_utf8_lossy(file_name[0]).into_owned();
-                    return Err(FileTreeError::EntryExists(path_str));
-                }
-                _ => {
-                    e.insert(node);
-                }
-            },
         }
-
-        Ok(())
     }
 
     pub fn get(&self, path: &[u8]) -> Option<&TreeNode> {
-        let components = split_path(path).ok()?;
-        if components.is_empty() {
-            return None;
-        }
-
-        let (parent_components, file_name) = components.split_at(components.len() - 1);
+        let mut components = PathComponents { remaining: path };
+        let mut component = components.next()?;
 
         let mut current = &self.root;
-        for component in parent_components {
-            let key = tree_key(component).ok()?;
-            match current.entries.get(&key) {
+        for next_component in components {
+            if next_component == b".." {
+                return None;
+            }
+            let key_ref = component_key(component).ok()?;
+            match current.entries.get(key_ref) {
                 Some(TreeNode::Directory(dir)) => {
                     current = dir;
+                    component = next_component;
                 }
                 _ => return None,
             }
         }
+        if component == b".." {
+            return None;
+        }
 
-        let key = tree_key(file_name[0]).ok()?;
-        current.entries.get(&key)
+        let key_ref = component_key(component).ok()?;
+        current.entries.get(key_ref)
     }
 
     pub fn get_mut(&mut self, path: &[u8]) -> Option<&mut TreeNode> {
-        let components = split_path(path).ok()?;
-        if components.is_empty() {
-            return None;
-        }
-
-        let (parent_components, file_name) = components.split_at(components.len() - 1);
+        let mut components = PathComponents { remaining: path };
+        let mut component = components.next()?;
 
         let mut current = &mut self.root;
-        for component in parent_components {
-            let key = tree_key(component).ok()?;
-            match current.entries.get_mut(&key) {
+        for next_component in components {
+            if next_component == b".." {
+                return None;
+            }
+            let key_ref = component_key(component).ok()?;
+            match current.entries.get_mut(key_ref) {
                 Some(TreeNode::Directory(dir)) => {
                     current = dir;
+                    component = next_component;
                 }
                 _ => return None,
             }
         }
+        if component == b".." {
+            return None;
+        }
 
-        let key = tree_key(file_name[0]).ok()?;
-        current.entries.get_mut(&key)
+        let key_ref = component_key(component).ok()?;
+        current.entries.get_mut(key_ref)
     }
 
     pub fn remove(&mut self, path: &[u8]) -> Option<TreeNode> {
-        let components = split_path(path).ok()?;
-        if components.is_empty() {
-            return None;
-        }
-
-        let (parent_components, file_name) = components.split_at(components.len() - 1);
+        let mut components = PathComponents { remaining: path };
+        let mut component = components.next()?;
 
         let mut current = &mut self.root;
-        for component in parent_components {
-            let key = tree_key(component).ok()?;
-            match current.entries.get_mut(&key) {
+        for next_component in components {
+            if next_component == b".." {
+                return None;
+            }
+            let key_ref = component_key(component).ok()?;
+            match current.entries.get_mut(key_ref) {
                 Some(TreeNode::Directory(dir)) => {
                     current = dir;
+                    component = next_component;
                 }
                 _ => return None,
             }
         }
+        if component == b".." {
+            return None;
+        }
 
-        let key = tree_key(file_name[0]).ok()?;
-        current.entries.remove(&key)
+        let key_ref = component_key(component).ok()?;
+        current.entries.remove(key_ref)
     }
 
     pub fn node_count(&self) -> u64 {
@@ -499,13 +492,25 @@ impl FileTree {
     }
 
     pub(crate) fn regular_file_link_counts(&self) -> HashMap<RegularFileId, u32> {
-        let mut counts = HashMap::new();
+        self.regular_file_link_counts_with_capacity(0)
+    }
+
+    fn regular_file_link_counts_with_capacity(
+        &self,
+        capacity: usize,
+    ) -> HashMap<RegularFileId, u32> {
+        let mut counts = HashMap::with_capacity(capacity);
         count_regular_links_in_dir(&self.root, &mut counts);
         counts
     }
 
     pub(crate) fn refresh_regular_nlinks(&mut self) {
         let counts = self.regular_file_link_counts();
+        refresh_regular_nlinks_in_dir(&mut self.root, &counts);
+    }
+
+    fn refresh_regular_nlinks_with_capacity(&mut self, capacity: usize) {
+        let counts = self.regular_file_link_counts_with_capacity(capacity);
         refresh_regular_nlinks_in_dir(&mut self.root, &counts);
     }
 
@@ -579,28 +584,97 @@ impl std::error::Error for FileTreeError {}
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-fn split_path(path: &[u8]) -> Result<Vec<&[u8]>, FileTreeError> {
-    let components: Vec<&[u8]> = path
-        .split(|&b| b == b'/')
-        .filter(|c| !c.is_empty())
-        .collect();
+struct PathComponents<'a> {
+    remaining: &'a [u8],
+}
 
-    if components.is_empty() {
-        return Err(FileTreeError::PathEmpty);
+impl<'a> Iterator for PathComponents<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.remaining;
+        let mut start = 0;
+        while start < bytes.len() && bytes[start] == b'/' {
+            start += 1;
+        }
+        if start >= bytes.len() {
+            self.remaining = &[];
+            return None;
+        }
+        if let Some(rel_slash) = bytes[start..].iter().position(|&b| b == b'/') {
+            let end = start + rel_slash;
+            self.remaining = &bytes[end + 1..];
+            Some(&bytes[start..end])
+        } else {
+            self.remaining = &[];
+            Some(&bytes[start..])
+        }
     }
+}
 
-    for component in &components {
-        if *component == b".." {
+/// Validate that `path` has at least one non-empty component and no `".."` traversal segment,
+/// without allocating a temporary `Vec`.
+fn validate_path_components(path: &[u8]) -> Result<PathComponents<'_>, FileTreeError> {
+    let mut has_component = false;
+    for component in path.split(|&b| b == b'/') {
+        if component.is_empty() {
+            continue;
+        }
+        if component == b".." {
             let path_str = String::from_utf8_lossy(path).into_owned();
             return Err(FileTreeError::PathTraversal(path_str));
         }
+        has_component = true;
     }
 
-    Ok(components)
+    if !has_component {
+        return Err(FileTreeError::PathEmpty);
+    }
+
+    Ok(PathComponents { remaining: path })
 }
 
-fn tree_key(component: &[u8]) -> Result<OsString, FileTreeError> {
-    os_string_from_bytes(component)
+fn ensure_child_dir<'a>(
+    entries: &'a mut BTreeMap<OsString, TreeNode>,
+    key_ref: &std::ffi::OsStr,
+    component: &[u8],
+) -> Result<&'a mut DirectoryNode, FileTreeError> {
+    use std::collections::btree_map::Entry;
+
+    match entries.get(key_ref) {
+        Some(TreeNode::Directory(_)) => match entries.get_mut(key_ref) {
+            Some(TreeNode::Directory(d)) => Ok(d),
+            _ => unreachable!(),
+        },
+        Some(_) => {
+            let path_str = String::from_utf8_lossy(component).into_owned();
+            Err(FileTreeError::NotADirectory(path_str))
+        }
+        None => {
+            let key = key_ref.to_os_string();
+            let dir = TreeNode::Directory(DirectoryNode::new(InodeMetadata::default()));
+            Ok(match entries.entry(key) {
+                Entry::Vacant(e) => match e.insert(dir) {
+                    TreeNode::Directory(d) => d,
+                    _ => unreachable!(),
+                },
+                Entry::Occupied(_) => unreachable!(),
+            })
+        }
+    }
+}
+
+#[cfg(unix)]
+fn component_key(component: &[u8]) -> Result<&std::ffi::OsStr, FileTreeError> {
+    use std::os::unix::ffi::OsStrExt;
+
+    Ok(std::ffi::OsStr::from_bytes(component))
+}
+
+#[cfg(not(unix))]
+fn component_key(component: &[u8]) -> Result<&std::ffi::OsStr, FileTreeError> {
+    std::str::from_utf8(component)
+        .map(std::ffi::OsStr::new)
         .map_err(|_| FileTreeError::InvalidPathEncoding(String::from_utf8_lossy(component).into()))
 }
 
@@ -678,6 +752,16 @@ fn strip_data_in_dir(dir: &mut DirectoryNode) {
     }
 }
 
+/// Structural provenance tree mirroring `DirectoryNode` during layer merging.
+///
+/// Keeping provenance aligned with the directory hierarchy turns whiteouts,
+/// opaque-directory clears, and file/directory replacements from O(W * N)
+/// full-map `Path::starts_with` scans into O(removed subtree) local tree ops.
+enum ProvenanceNode {
+    Directory(BTreeMap<OsString, ProvenanceNode>),
+    Leaf(usize),
+}
+
 /// Merge multiple layer trees into a single tree with provenance tracking.
 ///
 /// Applies layers bottom-to-top, handling whiteouts and opaque directories.
@@ -688,42 +772,46 @@ fn strip_data_in_dir(dir: &mut DirectoryNode) {
 /// (0-based, bottom-to-top).
 pub fn merge_layers_with_provenance(layers: Vec<FileTree>) -> (FileTree, HashMap<PathBuf, usize>) {
     let mut merged = FileTree::new();
-    let mut provenance: HashMap<PathBuf, usize> = HashMap::new();
+    let mut root_prov: BTreeMap<OsString, ProvenanceNode> = BTreeMap::new();
 
     for (layer_idx, layer) in layers.into_iter().enumerate() {
-        let path = PathBuf::new();
-        merge_directory_with_provenance(
+        merge_directory_entries_with_provenance(
             &mut merged.root,
-            layer.root,
+            layer.root.entries,
             layer_idx,
-            &path,
-            &mut provenance,
+            &mut root_prov,
         );
     }
 
     // Strip opaque xattrs from the final merged tree — they are overlayfs
     // directives consumed by the merge, not meaningful in fsmeta.
     strip_opaque_xattrs(&mut merged.root);
-    merged.refresh_regular_nlinks();
+
+    // Flatten structural provenance into the output map in a single pass using
+    // one reusable PathBuf and exact pre-sized map capacity, then reuse the
+    // exact leaf count to avoid HashMap rehashes when refreshing nlinks.
+    let leaf_count = count_provenance_leaves(&root_prov);
+    let mut provenance = HashMap::with_capacity(leaf_count);
+    let mut path_buf = PathBuf::with_capacity(256);
+    flatten_provenance(&root_prov, &mut path_buf, &mut provenance);
+
+    merged.refresh_regular_nlinks_with_capacity(leaf_count);
 
     (merged, provenance)
 }
 
-fn merge_directory_with_provenance(
+fn merge_directory_entries_with_provenance(
     base: &mut DirectoryNode,
-    layer: DirectoryNode,
+    layer_entries: BTreeMap<OsString, TreeNode>,
     layer_idx: usize,
-    current_path: &Path,
-    provenance: &mut HashMap<PathBuf, usize>,
+    prov_dir: &mut BTreeMap<OsString, ProvenanceNode>,
 ) {
-    for (name, layer_node) in layer.entries {
-        let child_path = current_path.join(&name);
-
-        // Whiteout: remove target from merged tree and its provenance.
+    for (name, layer_node) in layer_entries {
+        // Whiteout: remove target from merged tree and its provenance subtree in O(log D + removed).
         if is_whiteout_device(&layer_node) {
-            // Remove provenance entries for the deleted item and all its descendants.
-            base.entries.remove(&name);
-            provenance.retain(|k, _| !k.starts_with(&child_path));
+            if base.entries.remove(&name).is_some() {
+                prov_dir.remove(&name);
+            }
             continue;
         }
 
@@ -731,61 +819,103 @@ fn merge_directory_with_provenance(
             TreeNode::Directory(layer_dir) => {
                 let opaque = has_opaque_xattr(&layer_dir);
 
-                match base.entries.get_mut(&name) {
-                    Some(TreeNode::Directory(base_dir)) => {
-                        if opaque {
-                            // Remove all provenance for entries under this directory.
-                            provenance.retain(|k, _| !k.starts_with(&child_path));
+                if matches!(base.entries.get(&name), Some(TreeNode::Directory(_))) {
+                    if opaque {
+                        if let Some(ProvenanceNode::Directory(existing_prov)) =
+                            prov_dir.get_mut(&name)
+                        {
+                            existing_prov.clear();
+                        }
+                        if let Some(TreeNode::Directory(base_dir)) = base.entries.get_mut(&name) {
                             base_dir.entries.clear();
                         }
+                    }
+                    if let Some(TreeNode::Directory(base_dir)) = base.entries.get_mut(&name) {
                         base_dir.metadata = layer_dir.metadata;
                         base_dir.xattrs = layer_dir.xattrs;
-                        merge_directory_with_provenance(
+                        let child_prov = match prov_dir.entry(name) {
+                            std::collections::btree_map::Entry::Occupied(mut e) => {
+                                if !matches!(e.get(), ProvenanceNode::Directory(_)) {
+                                    e.insert(ProvenanceNode::Directory(BTreeMap::new()));
+                                }
+                                match e.into_mut() {
+                                    ProvenanceNode::Directory(map) => map,
+                                    ProvenanceNode::Leaf(_) => unreachable!(),
+                                }
+                            }
+                            std::collections::btree_map::Entry::Vacant(e) => {
+                                match e.insert(ProvenanceNode::Directory(BTreeMap::new())) {
+                                    ProvenanceNode::Directory(map) => map,
+                                    ProvenanceNode::Leaf(_) => unreachable!(),
+                                }
+                            }
+                        };
+                        merge_directory_entries_with_provenance(
                             base_dir,
-                            DirectoryNode {
-                                metadata: InodeMetadata::default(),
-                                xattrs: Vec::new(),
-                                entries: layer_dir.entries,
-                            },
+                            layer_dir.entries,
                             layer_idx,
-                            &child_path,
-                            provenance,
+                            child_prov,
                         );
                     }
-                    _ => {
-                        // New directory replaces whatever was there.
-                        provenance.retain(|k, _| !k.starts_with(&child_path));
-                        // Record provenance for all entries in the new directory.
-                        record_provenance_recursive(&layer_dir, layer_idx, &child_path, provenance);
-                        base.entries.insert(name, TreeNode::Directory(layer_dir));
-                    }
+                } else {
+                    // New directory replaces whatever was there (or fills a vacant slot).
+                    let prov_sub = build_provenance_subtree(&layer_dir, layer_idx);
+                    prov_dir.insert(name.clone(), prov_sub);
+                    base.entries.insert(name, TreeNode::Directory(layer_dir));
                 }
             }
             other => {
-                // Non-directory entry: record provenance.
-                provenance.insert(child_path, layer_idx);
+                // Non-directory entry: record provenance (also discards any prior subtree
+                // if this leaf replaced an existing directory).
+                prov_dir.insert(name.clone(), ProvenanceNode::Leaf(layer_idx));
                 base.entries.insert(name, other);
             }
         }
     }
 }
 
-fn record_provenance_recursive(
-    dir: &DirectoryNode,
-    layer_idx: usize,
-    current_path: &Path,
-    provenance: &mut HashMap<PathBuf, usize>,
-) {
+fn build_provenance_subtree(dir: &DirectoryNode, layer_idx: usize) -> ProvenanceNode {
+    let mut children = BTreeMap::new();
     for (name, child) in &dir.entries {
-        let child_path = current_path.join(name);
         match child {
             TreeNode::Directory(child_dir) => {
-                record_provenance_recursive(child_dir, layer_idx, &child_path, provenance);
+                children.insert(name.clone(), build_provenance_subtree(child_dir, layer_idx));
             }
             _ => {
-                provenance.insert(child_path, layer_idx);
+                children.insert(name.clone(), ProvenanceNode::Leaf(layer_idx));
             }
         }
+    }
+    ProvenanceNode::Directory(children)
+}
+
+fn count_provenance_leaves(dir: &BTreeMap<OsString, ProvenanceNode>) -> usize {
+    let mut count = 0usize;
+    for node in dir.values() {
+        match node {
+            ProvenanceNode::Directory(children) => count += count_provenance_leaves(children),
+            ProvenanceNode::Leaf(_) => count += 1,
+        }
+    }
+    count
+}
+
+fn flatten_provenance(
+    dir: &BTreeMap<OsString, ProvenanceNode>,
+    path_buf: &mut PathBuf,
+    out: &mut HashMap<PathBuf, usize>,
+) {
+    for (name, node) in dir {
+        path_buf.push(name);
+        match node {
+            ProvenanceNode::Directory(children) => {
+                flatten_provenance(children, path_buf, out);
+            }
+            ProvenanceNode::Leaf(layer_idx) => {
+                out.insert(path_buf.clone(), *layer_idx);
+            }
+        }
+        path_buf.pop();
     }
 }
 
@@ -1072,5 +1202,133 @@ mod tests {
         assert_eq!(limits.max_path_length, 4096);
         assert_eq!(limits.max_path_depth, 128);
         assert_eq!(limits.max_symlink_target, 4096);
+    }
+
+    #[test]
+    fn merge_layers_with_provenance_handles_nested_whiteouts_opaque_dirs_and_prefix_siblings() {
+        // Layer 0: base files + sibling prefixes + directory to be replaced by file + file to be replaced by dir
+        let mut l0 = FileTree::new();
+        l0.insert(b"a/b/old.txt", make_regular_file(b"old"))
+            .unwrap();
+        l0.insert(b"a/bc/keep.txt", make_regular_file(b"keep"))
+            .unwrap();
+        l0.insert(b"sub/deep/stale.txt", make_regular_file(b"stale"))
+            .unwrap();
+        l0.insert(b"opa/old1.txt", make_regular_file(b"o1"))
+            .unwrap();
+        l0.insert(b"opa/inner/old2.txt", make_regular_file(b"o2"))
+            .unwrap();
+        l0.insert(b"file_to_dir", make_regular_file(b"f")).unwrap();
+        l0.insert(b"dir_to_file/child.txt", make_regular_file(b"c"))
+            .unwrap();
+
+        // Layer 1: whiteout a/b (must not touch a/bc), whiteout sub, opaque opa with new child,
+        // whiteout non-existent path, replace file_to_dir with dir, replace dir_to_file with file.
+        let mut l1 = FileTree::new();
+        l1.insert(b"a/b", make_whiteout()).unwrap();
+        l1.insert(b"sub", make_whiteout()).unwrap();
+        l1.insert(b"nonexistent", make_whiteout()).unwrap();
+        let mut opa = make_opaque_directory();
+        opa.entries
+            .insert(OsString::from("fresh.txt"), make_regular_file(b"fresh"));
+        l1.root
+            .entries
+            .insert(OsString::from("opa"), TreeNode::Directory(opa));
+        let mut ftd = DirectoryNode::new(InodeMetadata::default());
+        ftd.entries
+            .insert(OsString::from("nested.txt"), make_regular_file(b"n"));
+        l1.root
+            .entries
+            .insert(OsString::from("file_to_dir"), TreeNode::Directory(ftd));
+        l1.insert(b"dir_to_file", make_regular_file(b"now_file"))
+            .unwrap();
+
+        // Layer 2: re-create sub/new.txt under previously whited-out directory, override nothing else
+        let mut l2 = FileTree::new();
+        l2.insert(b"sub/new.txt", make_regular_file(b"new"))
+            .unwrap();
+
+        let (merged, prov) = merge_layers_with_provenance(vec![l0, l1, l2]);
+
+        assert!(merged.get(b"a/b").is_none());
+        assert!(merged.get(b"a/b/old.txt").is_none());
+        assert!(merged.get(b"a/bc/keep.txt").is_some());
+        assert!(merged.get(b"sub/deep/stale.txt").is_none());
+        assert!(merged.get(b"sub/new.txt").is_some());
+        assert!(merged.get(b"opa/old1.txt").is_none());
+        assert!(merged.get(b"opa/inner/old2.txt").is_none());
+        assert!(merged.get(b"opa/fresh.txt").is_some());
+        assert!(merged.get(b"file_to_dir/nested.txt").is_some());
+        assert!(merged.get(b"dir_to_file/child.txt").is_none());
+        assert!(matches!(
+            merged.get(b"dir_to_file"),
+            Some(TreeNode::RegularFile(_))
+        ));
+
+        // Opaque xattr must be stripped from merged tree.
+        if let Some(TreeNode::Directory(opa_dir)) = merged.get(b"opa") {
+            assert!(!has_opaque_xattr(opa_dir));
+        } else {
+            panic!("expected opa directory");
+        }
+
+        assert!(!prov.contains_key(&PathBuf::from("a/b/old.txt")));
+        assert!(!prov.contains_key(&PathBuf::from("sub/deep/stale.txt")));
+        assert!(!prov.contains_key(&PathBuf::from("opa/old1.txt")));
+        assert!(!prov.contains_key(&PathBuf::from("opa/inner/old2.txt")));
+        assert!(!prov.contains_key(&PathBuf::from("dir_to_file/child.txt")));
+        assert_eq!(prov.get(&PathBuf::from("a/bc/keep.txt")), Some(&0));
+        assert_eq!(prov.get(&PathBuf::from("opa/fresh.txt")), Some(&1));
+        assert_eq!(prov.get(&PathBuf::from("file_to_dir/nested.txt")), Some(&1));
+        assert_eq!(prov.get(&PathBuf::from("dir_to_file")), Some(&1));
+        assert_eq!(prov.get(&PathBuf::from("sub/new.txt")), Some(&2));
+        assert_eq!(prov.len(), 5);
+    }
+
+    #[test]
+    fn file_tree_path_edge_cases_match_semantics() {
+        let mut tree = FileTree::new();
+        assert!(matches!(
+            tree.insert(b"", make_regular_file(b"x")),
+            Err(FileTreeError::PathEmpty)
+        ));
+        assert!(matches!(
+            tree.insert(b"///", make_regular_file(b"x")),
+            Err(FileTreeError::PathEmpty)
+        ));
+        assert!(tree.get(b"").is_none());
+        assert!(tree.get(b"///").is_none());
+        assert!(tree.get_mut(b"///").is_none());
+        assert!(tree.remove(b"///").is_none());
+
+        tree.insert(b"/a//b/c.txt", make_regular_file(b"v1"))
+            .unwrap();
+        assert!(tree.get(b"a/b/c.txt").is_some());
+        assert!(tree.get(b"/a/b/c.txt/").is_some());
+        assert!(tree.get_mut(b"a//b/c.txt").is_some());
+
+        // Overwriting regular file via insert succeeds.
+        tree.insert(b"a/b/c.txt", make_regular_file(b"v2")).unwrap();
+        match tree.get(b"a/b/c.txt").unwrap() {
+            TreeNode::RegularFile(f) => assert_eq!(f.data, FileData::Memory(b"v2".to_vec())),
+            _ => panic!("expected regular file"),
+        }
+
+        // Traversal is rejected before checking intermediate entry kinds.
+        tree.insert(b"plain", make_regular_file(b"leaf")).unwrap();
+        assert!(matches!(
+            tree.insert(b"plain/../escape", make_regular_file(b"bad")),
+            Err(FileTreeError::PathTraversal(_))
+        ));
+        assert!(tree.get(b"plain/../escape").is_none());
+        assert!(tree.get(b"plain/..").is_none());
+        assert!(tree.get(b"..").is_none());
+        assert!(tree.get(b"a/b/..").is_none());
+        assert!(tree.get_mut(b"a/b/..").is_none());
+        assert!(tree.remove(b"a/b/..").is_none());
+
+        // Removing existing entry returns it; missing returns None.
+        assert!(tree.remove(b"a/b/c.txt").is_some());
+        assert!(tree.remove(b"a/b/c.txt").is_none());
     }
 }
