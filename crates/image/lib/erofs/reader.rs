@@ -17,18 +17,54 @@ use super::format::{
     EROFS_XATTR_INDEX_SECURITY, EROFS_XATTR_INDEX_TRUSTED, EROFS_XATTR_INDEX_USER, S_IFBLK,
     S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, erofs_xattr_align,
 };
-use crate::path_bytes::os_string_from_vec;
+use crate::path_bytes::os_string_from_bytes;
 use crate::tree::{InodeMetadata, Xattr};
+
+//--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+/// Fixed page size for bounded positional read caching (64 KiB).
+const CACHE_PAGE_SIZE: usize = 64 * 1024;
+/// Hard cap on cached metadata/superblock pages (768 KiB).
+const MAX_META_PAGES: usize = 12;
+/// Hard cap on cached data-area directory pages (256 KiB), kept separate so
+/// repeated directory lookups never evict hot metadata inodes.
+const MAX_DIR_PAGES: usize = 4;
 
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
+struct CachedPage {
+    page_idx: u64,
+    last_used: u64,
+    data: Vec<u8>,
+}
+
 /// A handle to an open EROFS image for reading.
 pub struct ErofsReader {
     file: File,
+    file_len: u64,
     meta_blkaddr: u32,
     root_nid: u32,
+    access_clock: u64,
+    meta_pages: Vec<CachedPage>,
+    dir_pages: Vec<CachedPage>,
+    cross_page_buf: Vec<u8>,
+    dir_scratch: Vec<u8>,
+}
+
+/// Stack-allocated file segments for one EROFS inode (at most 2: full blocks + inline tail).
+struct InodeSegments {
+    segments: [(u64, u64); 2],
+    len: usize,
+}
+
+impl InodeSegments {
+    fn as_slice(&self) -> &[(u64, u64)] {
+        &self.segments[..self.len]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +128,7 @@ pub(crate) struct ErofsInodeDebugInfo {
 impl ErofsReader {
     /// Open an EROFS image by parsing the superblock.
     pub fn new(file: File) -> io::Result<Self> {
+        let file_len = file.metadata()?.len();
         let mut sb = [0u8; 128];
         read_exact_at(&file, EROFS_SUPER_OFFSET, &mut sb)?;
 
@@ -108,8 +145,14 @@ impl ErofsReader {
 
         Ok(Self {
             file,
+            file_len,
             meta_blkaddr,
             root_nid,
+            access_clock: 0,
+            meta_pages: Vec::new(),
+            dir_pages: Vec::new(),
+            cross_page_buf: Vec::new(),
+            dir_scratch: Vec::new(),
         })
     }
 
@@ -159,7 +202,8 @@ impl ErofsReader {
         let root = self.read_inode(self.root_nid)?;
         let mut entries = Vec::new();
         let mut visited = HashSet::new();
-        self.walk_dir(&root, Vec::new(), &mut entries, &mut visited)?;
+        let mut path_buf = Vec::new();
+        self.walk_dir(&root, &mut path_buf, &mut entries, &mut visited)?;
         Ok(entries)
     }
 
@@ -180,7 +224,46 @@ impl ErofsReader {
     {
         let root = self.read_inode(self.root_nid)?;
         let mut visited = HashSet::new();
-        self.walk_dir_entries(&root, Vec::new(), &mut visited, &mut visit)
+        let mut path_buf = Vec::with_capacity(256);
+        self.walk_dir_entries(&root, &mut path_buf, &mut visited, &mut visit)
+    }
+
+    /// Stream a regular file's bytes by NID via `write_chunk` using a caller-supplied buffer,
+    /// avoiding `File::try_clone` (`dup`) and per-file heap allocations.
+    pub(crate) fn copy_file_data_by_nid_with(
+        &mut self,
+        nid: u32,
+        expected_size: u64,
+        mut write_chunk: impl FnMut(&[u8]) -> io::Result<()>,
+        buf: &mut [u8],
+    ) -> io::Result<u64> {
+        let inode = self.read_inode(nid)?;
+        if (inode.mode & S_IFMT) != S_IFREG {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "target is not a regular file",
+            ));
+        }
+        let _ = self.checked_inode_data_len(&inode)?;
+        let segments = self.inode_data_segments(&inode)?;
+        let mut written = 0u64;
+        for (mut file_offset, mut remaining) in segments.as_slice().iter().copied() {
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(buf.len());
+                read_exact_at(&self.file, file_offset, &mut buf[..to_read])?;
+                write_chunk(&buf[..to_read])?;
+                file_offset += to_read as u64;
+                remaining -= to_read as u64;
+                written += to_read as u64;
+            }
+        }
+        if written != expected_size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "EROFS regular-file length changed while reconstructing layer",
+            ));
+        }
+        Ok(written)
     }
 
     /// Create a streaming reader for a regular file inode by NID.
@@ -195,7 +278,7 @@ impl ErofsReader {
 
         Ok(ErofsFileDataReader {
             file: self.file.try_clone()?,
-            segments: self.inode_data_segments(&inode)?,
+            segments: self.inode_data_segments(&inode)?.as_slice().to_vec(),
             segment_index: 0,
             segment_offset: 0,
         })
@@ -234,11 +317,7 @@ impl ErofsReader {
                 "EROFS root inode is not a directory",
             ));
         }
-        let xattrs = self
-            .read_inode_xattrs(&inode)?
-            .into_iter()
-            .map(|(name, value)| Xattr { name, value })
-            .collect();
+        let xattrs = self.read_inode_xattrs_typed(&inode)?;
         Ok((inode.metadata(), xattrs))
     }
 
@@ -246,11 +325,7 @@ impl ErofsReader {
     /// file type bits.
     pub fn entry_metadata(&mut self, path: &str) -> io::Result<(InodeMetadata, Vec<Xattr>)> {
         let inode = self.lookup_path(path)?;
-        let xattrs = self
-            .read_inode_xattrs(&inode)?
-            .into_iter()
-            .map(|(name, value)| Xattr { name, value })
-            .collect();
+        let xattrs = self.read_inode_xattrs_typed(&inode)?;
         Ok((inode.metadata(), xattrs))
     }
 
@@ -281,11 +356,164 @@ impl ErofsReader {
         (self.meta_blkaddr as u64) * (EROFS_BLKSIZ as u64) + (nid as u64) * 32
     }
 
+    fn find_page_in(pool: &[CachedPage], page_idx: u64) -> Option<(usize, usize)> {
+        for (slot, page) in pool.iter().enumerate() {
+            if page.page_idx == page_idx {
+                return Some((slot, page.data.len()));
+            }
+        }
+        None
+    }
+
+    fn load_page_into(
+        file: &File,
+        file_len: u64,
+        pool: &mut Vec<CachedPage>,
+        max_pages: usize,
+        access_clock: &mut u64,
+        page_idx: u64,
+    ) -> io::Result<(usize, usize)> {
+        *access_clock += 1;
+        let tick = *access_clock;
+        let page_size = CACHE_PAGE_SIZE as u64;
+        let page_offset = page_idx * page_size;
+        if page_offset >= file_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF",
+            ));
+        }
+        let read_len = (file_len - page_offset).min(page_size) as usize;
+
+        let slot = if let Some((idx, _)) = pool
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.page_idx == page_idx)
+        {
+            idx
+        } else if pool.len() < max_pages {
+            let idx = pool.len();
+            pool.push(CachedPage {
+                page_idx,
+                last_used: tick,
+                data: vec![0u8; read_len],
+            });
+            read_exact_at(file, page_offset, &mut pool[idx].data)?;
+            return Ok((idx, read_len));
+        } else {
+            pool.iter()
+                .enumerate()
+                .min_by_key(|(_, p)| p.last_used)
+                .map(|(idx, _)| idx)
+                .unwrap_or(0)
+        };
+
+        pool[slot].page_idx = page_idx;
+        pool[slot].last_used = tick;
+        pool[slot].data.resize(read_len, 0);
+        read_exact_at(file, page_offset, &mut pool[slot].data)?;
+        Ok((slot, read_len))
+    }
+
+    /// Locate `[offset, offset + len)` inside either the metadata page pool or (when
+    /// `allow_dir_pool` is true) the dedicated directory-data page pool.
+    ///
+    /// Returns `(in_meta_pool, slot, offset_in_page, avail_in_page)`.
+    fn ensure_cached_page(
+        &mut self,
+        allow_dir_pool: bool,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<(bool, usize, usize, usize)> {
+        let end = offset.checked_add(len as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "metadata offset overflow")
+        })?;
+        if end > self.file_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF",
+            ));
+        }
+        if len == 0 {
+            return Ok((true, 0, 0, 0));
+        }
+
+        let page_size = CACHE_PAGE_SIZE as u64;
+        let page_idx = offset / page_size;
+        let in_page = (offset % page_size) as usize;
+
+        if let Some((slot, page_len)) = Self::find_page_in(&self.meta_pages, page_idx) {
+            self.access_clock += 1;
+            self.meta_pages[slot].last_used = self.access_clock;
+            return Ok((true, slot, in_page, page_len - in_page));
+        }
+
+        if allow_dir_pool {
+            if let Some((slot, page_len)) = Self::find_page_in(&self.dir_pages, page_idx) {
+                self.access_clock += 1;
+                self.dir_pages[slot].last_used = self.access_clock;
+                return Ok((false, slot, in_page, page_len - in_page));
+            }
+            let (slot, page_len) = Self::load_page_into(
+                &self.file,
+                self.file_len,
+                &mut self.dir_pages,
+                MAX_DIR_PAGES,
+                &mut self.access_clock,
+                page_idx,
+            )?;
+            return Ok((false, slot, in_page, page_len - in_page));
+        }
+
+        let (slot, page_len) = Self::load_page_into(
+            &self.file,
+            self.file_len,
+            &mut self.meta_pages,
+            MAX_META_PAGES,
+            &mut self.access_clock,
+            page_idx,
+        )?;
+        Ok((true, slot, in_page, page_len - in_page))
+    }
+
+    fn read_meta_slice(&mut self, offset: u64, len: usize) -> io::Result<&[u8]> {
+        if len == 0 {
+            return Ok(&[]);
+        }
+        let (in_meta, slot, in_page, avail) = self.ensure_cached_page(false, offset, len)?;
+        if len <= avail {
+            let pool = if in_meta {
+                &self.meta_pages
+            } else {
+                &self.dir_pages
+            };
+            return Ok(&pool[slot].data[in_page..in_page + len]);
+        }
+
+        // Request spans a 64 KiB page boundary: stitch the pieces into `cross_page_buf`.
+        self.cross_page_buf.clear();
+        self.cross_page_buf.reserve(len);
+        let mut remaining = len;
+        let mut cur_offset = offset;
+        while remaining > 0 {
+            let (in_meta, slot, in_page, avail) = self.ensure_cached_page(false, cur_offset, 1)?;
+            let take = remaining.min(avail);
+            let pool = if in_meta {
+                &self.meta_pages
+            } else {
+                &self.dir_pages
+            };
+            self.cross_page_buf
+                .extend_from_slice(&pool[slot].data[in_page..in_page + take]);
+            cur_offset += take as u64;
+            remaining -= take;
+        }
+        Ok(&self.cross_page_buf[..len])
+    }
+
     fn read_inode(&mut self, nid: u32) -> io::Result<InodeInfo> {
         let offset = self.inode_offset(nid);
-
-        let mut buf = [0u8; EROFS_INODE_EXTENDED_SIZE as usize];
-        read_exact_at(&self.file, offset, &mut buf)?;
+        let buf = self.read_meta_slice(offset, EROFS_INODE_EXTENDED_SIZE as usize)?;
 
         let i_format = u16::from_le_bytes([buf[0], buf[1]]);
         let i_xattr_icount = u16::from_le_bytes([buf[2], buf[3]]);
@@ -330,13 +558,8 @@ impl ErofsReader {
     }
 
     fn lookup_path(&mut self, path: &str) -> io::Result<InodeInfo> {
-        let components: Vec<&str> = path
-            .trim_start_matches('/')
-            .split('/')
-            .filter(|c| !c.is_empty())
-            .collect();
-
-        if components.is_empty() {
+        let trimmed = path.trim_start_matches('/');
+        if trimmed.is_empty() {
             if path == "/" {
                 return self.read_inode(self.root_nid);
             }
@@ -344,7 +567,8 @@ impl ErofsReader {
         }
 
         let mut current_nid = self.root_nid;
-        for (i, component) in components.iter().enumerate() {
+        let mut parts = trimmed.split('/').filter(|c| !c.is_empty()).peekable();
+        while let Some(component) = parts.next() {
             let inode = self.read_inode(current_nid)?;
             let mode_type = inode.mode & S_IFMT;
 
@@ -356,7 +580,7 @@ impl ErofsReader {
             }
 
             let target_nid = self.lookup_in_dir(&inode, component)?;
-            if i + 1 == components.len() {
+            if parts.peek().is_none() {
                 return self.read_inode(target_nid);
             }
 
@@ -383,22 +607,40 @@ impl ErofsReader {
 
         while left < right {
             let mid = (left + right) / 2;
-            let block = self.read_inode_data_block(dir_inode, mid)?;
-            let dirent_count = dir_block_dirent_count(&block)?;
-            let first_name = dirent_name(&block, 0, dirent_count)?;
-            let last_name = dirent_name(&block, dirent_count - 1, dirent_count)?;
+            let (file_offset, len) = self.inode_block_file_range(dir_inode, mid)?;
+            if len == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("entry '{name}' not found in directory"),
+                ));
+            }
 
+            let (in_meta, slot, in_page, avail) =
+                self.ensure_cached_page(true, file_offset, len)?;
+            let block: &[u8] = if len <= avail {
+                let pool = if in_meta {
+                    &self.meta_pages
+                } else {
+                    &self.dir_pages
+                };
+                &pool[slot].data[in_page..in_page + len]
+            } else {
+                self.read_block_into_scratch(file_offset, len)?;
+                &self.dir_scratch[..len]
+            };
+
+            let dirent_count = dir_block_dirent_count(block)?;
+            let first_name = dirent_name(block, 0, dirent_count)?;
+            let last_name = dirent_name(block, dirent_count - 1, dirent_count)?;
             if target < first_name {
                 right = mid;
                 continue;
             }
-
             if target > last_name {
                 left = mid + 1;
                 continue;
             }
-
-            return lookup_in_dir_block(&block, dirent_count, target)?.ok_or_else(|| {
+            return lookup_in_dir_block(block, dirent_count, target)?.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("entry '{name}' not found in directory"),
@@ -415,7 +657,7 @@ impl ErofsReader {
     fn walk_dir(
         &mut self,
         dir_inode: &InodeInfo,
-        dir_path: Vec<u8>,
+        path_buf: &mut Vec<u8>,
         entries: &mut Vec<ErofsTreeEntry>,
         visited: &mut HashSet<u32>,
     ) -> io::Result<()> {
@@ -431,15 +673,17 @@ impl ErofsReader {
                 return Ok(());
             }
 
-            let path = join_image_path(&dir_path, name)?;
+            let prev_len = path_buf.len();
+            push_image_path_component(path_buf, name)?;
             let inode = reader.read_inode(nid)?;
-            let entry = reader.tree_entry(path.clone(), &inode)?;
+            let entry = reader.tree_entry(path_buf, &inode)?;
             let is_dir = entry.kind == ErofsEntryKind::Directory;
             entries.push(entry);
 
             if is_dir {
-                reader.walk_dir(&inode, path, entries, visited)?;
+                reader.walk_dir(&inode, path_buf, entries, visited)?;
             }
+            path_buf.truncate(prev_len);
             Ok(())
         })?;
 
@@ -449,7 +693,7 @@ impl ErofsReader {
     fn walk_dir_entries<E, F>(
         &mut self,
         dir_inode: &InodeInfo,
-        dir_path: Vec<u8>,
+        path_buf: &mut Vec<u8>,
         visited: &mut HashSet<u32>,
         visit: &mut F,
     ) -> Result<(), E>
@@ -470,15 +714,17 @@ impl ErofsReader {
                 return Ok(());
             }
 
-            let path = join_image_path(&dir_path, name)?;
+            let prev_len = path_buf.len();
+            push_image_path_component(path_buf, name)?;
             let inode = reader.read_inode(nid)?;
-            let entry = reader.tree_entry(path.clone(), &inode)?;
+            let entry = reader.tree_entry(path_buf, &inode)?;
             let is_dir = entry.kind == ErofsEntryKind::Directory;
-            visit(reader, &path, entry)?;
+            visit(reader, path_buf, entry)?;
 
             if is_dir {
-                reader.walk_dir_entries(&inode, path, visited, visit)?;
+                reader.walk_dir_entries(&inode, path_buf, visited, visit)?;
             }
+            path_buf.truncate(prev_len);
             Ok(())
         })?;
 
@@ -497,27 +743,109 @@ impl ErofsReader {
         }
 
         let blksiz = EROFS_BLKSIZ as usize;
-        let block_count = self.checked_inode_data_len(dir_inode)?.div_ceil(blksiz);
+        let size = self.checked_inode_data_len(dir_inode)?;
+        if size == 0 {
+            return Ok(());
+        }
+        let block_count = size.div_ceil(blksiz);
 
+        let use_page_cache = dir_inode.data_layout != EROFS_INODE_FLAT_PLAIN;
         for block_index in 0..block_count {
-            let block = self.read_inode_data_block(dir_inode, block_index)?;
-            if block.is_empty() {
+            let (file_offset, len) = self.inode_block_file_range(dir_inode, block_index)?;
+            if len == 0 {
                 continue;
             }
-            let dirent_count = dir_block_dirent_count(&block)?;
-            for idx in 0..dirent_count {
-                let name = dirent_name(&block, idx, dirent_count)?;
-                if name.is_empty() {
-                    continue;
-                }
-                visit(self, name, dirent_nid(&block, idx)?)?;
+            if use_page_cache {
+                self.visit_dir_block_cached(file_offset, len, visit)?;
+            } else {
+                self.visit_dir_block_direct(file_offset, len, visit)?;
             }
         }
 
         Ok(())
     }
 
-    fn tree_entry(&mut self, path: Vec<u8>, inode: &InodeInfo) -> io::Result<ErofsTreeEntry> {
+    fn visit_dir_block_cached<E, F>(
+        &mut self,
+        file_offset: u64,
+        len: usize,
+        visit: &mut F,
+    ) -> Result<(), E>
+    where
+        E: From<io::Error>,
+        F: FnMut(&mut Self, &[u8], u32) -> Result<(), E>,
+    {
+        let mut block_buf = std::mem::take(&mut self.dir_scratch);
+        block_buf.clear();
+        let load_res = (|| -> io::Result<()> {
+            let mut remaining = len;
+            let mut cur_offset = file_offset;
+            while remaining > 0 {
+                let (in_meta, slot, in_page, avail) =
+                    self.ensure_cached_page(true, cur_offset, 1)?;
+                let take = remaining.min(avail);
+                let pool = if in_meta {
+                    &self.meta_pages
+                } else {
+                    &self.dir_pages
+                };
+                block_buf.extend_from_slice(&pool[slot].data[in_page..in_page + take]);
+                cur_offset += take as u64;
+                remaining -= take;
+            }
+            Ok(())
+        })();
+
+        let res = match load_res {
+            Ok(()) => self.visit_dir_block_buf(&mut block_buf, visit),
+            Err(e) => Err(e.into()),
+        };
+        self.dir_scratch = block_buf;
+        res
+    }
+
+    fn visit_dir_block_direct<E, F>(
+        &mut self,
+        file_offset: u64,
+        len: usize,
+        visit: &mut F,
+    ) -> Result<(), E>
+    where
+        E: From<io::Error>,
+        F: FnMut(&mut Self, &[u8], u32) -> Result<(), E>,
+    {
+        let mut block_buf = std::mem::take(&mut self.dir_scratch);
+        block_buf.resize(len, 0);
+        let res = match read_exact_at(&self.file, file_offset, &mut block_buf) {
+            Ok(()) => self.visit_dir_block_buf(&mut block_buf, visit),
+            Err(e) => Err(e.into()),
+        };
+        self.dir_scratch = block_buf;
+        res
+    }
+
+    fn visit_dir_block_buf<E, F>(&mut self, block_buf: &mut [u8], visit: &mut F) -> Result<(), E>
+    where
+        E: From<io::Error>,
+        F: FnMut(&mut Self, &[u8], u32) -> Result<(), E>,
+    {
+        let dirent_count = dir_block_dirent_count(block_buf)?;
+        for idx in 0..dirent_count {
+            let name = dirent_name(block_buf, idx, dirent_count)?;
+            if name.is_empty() {
+                continue;
+            }
+            visit(self, name, dirent_nid(block_buf, idx)?)?;
+        }
+        Ok(())
+    }
+
+    fn read_block_into_scratch(&mut self, file_offset: u64, len: usize) -> io::Result<()> {
+        self.dir_scratch.resize(len, 0);
+        read_exact_at(&self.file, file_offset, &mut self.dir_scratch)
+    }
+
+    fn tree_entry(&mut self, path: &[u8], inode: &InodeInfo) -> io::Result<ErofsTreeEntry> {
         let kind = inode_kind(inode)?;
         let rdev = if matches!(
             kind,
@@ -529,15 +857,11 @@ impl ErofsReader {
         };
 
         Ok(ErofsTreeEntry {
-            path: PathBuf::from(os_string_from_vec(path)?),
+            path: PathBuf::from(os_string_from_bytes(path)?),
             nid: inode.nid,
             kind,
             metadata: inode.metadata(),
-            xattrs: self
-                .read_inode_xattrs(inode)?
-                .into_iter()
-                .map(|(name, value)| Xattr { name, value })
-                .collect(),
+            xattrs: self.read_inode_xattrs_typed(inode)?,
             size: inode.size,
             rdev,
         })
@@ -563,25 +887,23 @@ impl ErofsReader {
             }
             EROFS_INODE_FLAT_INLINE => {
                 let full_blocks = size / blksiz;
-                let tail_size = size % blksiz;
-                let mut data = Vec::with_capacity(size);
+                let full_bytes = full_blocks * blksiz;
+                let tail_size = size - full_bytes;
+                let mut data = vec![0u8; size];
 
-                // Read full blocks from data area.
-                if full_blocks > 0 && inode.startblk_lo != EROFS_NULL_ADDR {
+                // Read full blocks from data area directly into destination buffer.
+                if full_bytes > 0 && inode.startblk_lo != EROFS_NULL_ADDR {
                     let data_offset = (inode.startblk_lo as u64) * (EROFS_BLKSIZ as u64);
-                    let mut block_data = vec![0u8; full_blocks * blksiz];
-                    read_exact_at(&self.file, data_offset, &mut block_data)?;
-                    data.extend_from_slice(&block_data);
+                    read_exact_at(&self.file, data_offset, &mut data[..full_bytes])?;
                 }
 
-                // Read inline tail from after inode metadata.
+                // Read inline tail from metadata cache (zero syscalls on cache hit).
                 if tail_size > 0 {
                     let inline_offset = self.inode_offset(inode.nid)
                         + EROFS_INODE_EXTENDED_SIZE as u64
                         + inode.xattr_ibody_size as u64;
-                    let mut tail = vec![0u8; tail_size];
-                    read_exact_at(&self.file, inline_offset, &mut tail)?;
-                    data.extend_from_slice(&tail);
+                    let tail = self.read_meta_slice(inline_offset, tail_size)?;
+                    data[full_bytes..].copy_from_slice(tail);
                 }
 
                 Ok(data)
@@ -593,85 +915,36 @@ impl ErofsReader {
         }
     }
 
-    fn read_inode_data_block(&self, inode: &InodeInfo, block_index: usize) -> io::Result<Vec<u8>> {
+    fn inode_block_file_range(
+        &self,
+        inode: &InodeInfo,
+        block_index: usize,
+    ) -> io::Result<(u64, usize)> {
         let blksiz = EROFS_BLKSIZ as usize;
         let size = self.checked_inode_data_len(inode)?;
         let start = block_index.checked_mul(blksiz).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "directory block overflow")
         })?;
         if start >= size {
-            return Ok(Vec::new());
+            return Ok((0, 0));
         }
-
-        let remaining = size - start;
-        let len = remaining.min(blksiz);
-        self.read_inode_data_range(inode, start as u64, len)
-    }
-
-    fn read_inode_data_range(
-        &self,
-        inode: &InodeInfo,
-        start: u64,
-        len: usize,
-    ) -> io::Result<Vec<u8>> {
-        let size = self.checked_inode_data_len(inode)? as u64;
-        let end = start
-            .checked_add(len as u64)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "inode range overflow"))?;
-        if end > size {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "inode data range exceeds inode size",
-            ));
-        }
-
+        let len = (size - start).min(blksiz);
         let segments = self.inode_data_segments(inode)?;
-        let mut data = vec![0u8; len];
-        let mut copied = 0usize;
-        let mut logical_start = 0u64;
-
-        for (file_offset, segment_len) in segments {
-            let logical_end = logical_start.checked_add(segment_len).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "inode segment range overflow")
-            })?;
-            let overlap_start = start.max(logical_start);
-            let overlap_end = end.min(logical_end);
-
-            if overlap_start < overlap_end {
-                let dst_start = (overlap_start - start) as usize;
-                let read_len = (overlap_end - overlap_start) as usize;
-                let source_offset = file_offset
-                    .checked_add(overlap_start - logical_start)
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "inode file offset overflow")
-                    })?;
-                read_exact_at(
-                    &self.file,
-                    source_offset,
-                    &mut data[dst_start..dst_start + read_len],
-                )?;
-                copied += read_len;
+        let mut logical_start = 0usize;
+        for &(file_offset, seg_len) in segments.as_slice() {
+            let seg_len = seg_len as usize;
+            let logical_end = logical_start + seg_len;
+            if start < logical_end && start >= logical_start {
+                let delta = start - logical_start;
+                return Ok((file_offset + delta as u64, len.min(seg_len - delta)));
             }
-
             logical_start = logical_end;
-            if logical_start >= end {
-                break;
-            }
         }
-
-        if copied != len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "inode data range is not fully backed",
-            ));
-        }
-
-        Ok(data)
+        Ok((0, 0))
     }
 
     fn checked_inode_data_len(&self, inode: &InodeInfo) -> io::Result<usize> {
-        let file_len = self.file.metadata()?.len();
-        if inode.size > file_len {
+        if inode.size > self.file_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "inode data size exceeds EROFS image size",
@@ -686,37 +959,49 @@ impl ErofsReader {
         })
     }
 
-    fn inode_data_segments(&self, inode: &InodeInfo) -> io::Result<Vec<(u64, u64)>> {
+    fn inode_data_segments(&self, inode: &InodeInfo) -> io::Result<InodeSegments> {
         let size = inode.size;
         if size == 0 {
-            return Ok(Vec::new());
+            return Ok(InodeSegments {
+                segments: [(0, 0); 2],
+                len: 0,
+            });
         }
 
         let blksiz = EROFS_BLKSIZ as u64;
         match inode.data_layout {
             EROFS_INODE_FLAT_PLAIN => {
                 if inode.startblk_lo == EROFS_NULL_ADDR {
-                    Ok(Vec::new())
+                    Ok(InodeSegments {
+                        segments: [(0, 0); 2],
+                        len: 0,
+                    })
                 } else {
-                    Ok(vec![((inode.startblk_lo as u64) * blksiz, size)])
+                    Ok(InodeSegments {
+                        segments: [((inode.startblk_lo as u64) * blksiz, size), (0, 0)],
+                        len: 1,
+                    })
                 }
             }
             EROFS_INODE_FLAT_INLINE => {
                 let full_blocks = size / blksiz;
                 let tail_size = size % blksiz;
-                let mut segments = Vec::new();
+                let mut segments = [(0, 0); 2];
+                let mut len = 0;
                 if full_blocks > 0 && inode.startblk_lo != EROFS_NULL_ADDR {
-                    segments.push(((inode.startblk_lo as u64) * blksiz, full_blocks * blksiz));
+                    segments[len] = ((inode.startblk_lo as u64) * blksiz, full_blocks * blksiz);
+                    len += 1;
                 }
                 if tail_size > 0 {
-                    segments.push((
+                    segments[len] = (
                         self.inode_offset(inode.nid)
                             + EROFS_INODE_EXTENDED_SIZE as u64
                             + inode.xattr_ibody_size as u64,
                         tail_size,
-                    ));
+                    );
+                    len += 1;
                 }
-                Ok(segments)
+                Ok(InodeSegments { segments, len })
             }
             _ => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -726,16 +1011,51 @@ impl ErofsReader {
     }
 
     fn inode_is_opaque(&mut self, inode: &InodeInfo) -> io::Result<bool> {
-        for (name, value) in self.read_inode_xattrs(inode)? {
-            if name == b"trusted.overlay.opaque" && value == b"y" {
+        if inode.xattr_ibody_size == 0 {
+            return Ok(false);
+        }
+        let total = inode.xattr_ibody_size as usize;
+        if total < EROFS_XATTR_IBODY_HEADER_SIZE as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "xattr ibody smaller than header",
+            ));
+        }
+        let ibody_start = self.inode_offset(inode.nid) + EROFS_INODE_EXTENDED_SIZE as u64;
+        let ibody = self.read_meta_slice(ibody_start, total)?;
+        let mut remaining = &ibody[EROFS_XATTR_IBODY_HEADER_SIZE as usize..];
+
+        while !remaining.is_empty() {
+            if remaining.len() < 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated xattr entry header",
+                ));
+            }
+            let name_len = remaining[0] as usize;
+            let name_index = remaining[1];
+            let value_len = u16::from_le_bytes([remaining[2], remaining[3]]) as usize;
+            let entry_size = 4 + name_len + value_len;
+            let aligned_size = erofs_xattr_align(entry_size);
+            if aligned_size > remaining.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "xattr entry exceeds ibody size",
+                ));
+            }
+            if name_index == EROFS_XATTR_INDEX_TRUSTED
+                && &remaining[4..4 + name_len] == b"overlay.opaque"
+                && &remaining[4 + name_len..4 + name_len + value_len] == b"y"
+            {
                 return Ok(true);
             }
+            remaining = &remaining[aligned_size..];
         }
 
         Ok(false)
     }
 
-    fn read_inode_xattrs(&mut self, inode: &InodeInfo) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    fn read_inode_xattrs_typed(&mut self, inode: &InodeInfo) -> io::Result<Vec<Xattr>> {
         if inode.xattr_ibody_size == 0 {
             return Ok(Vec::new());
         }
@@ -748,45 +1068,39 @@ impl ErofsReader {
             ));
         }
 
-        let mut offset = self.inode_offset(inode.nid)
-            + EROFS_INODE_EXTENDED_SIZE as u64
-            + EROFS_XATTR_IBODY_HEADER_SIZE as u64;
-        let mut remaining = total - EROFS_XATTR_IBODY_HEADER_SIZE as usize;
+        let ibody_start = self.inode_offset(inode.nid) + EROFS_INODE_EXTENDED_SIZE as u64;
+        let ibody = self.read_meta_slice(ibody_start, total)?;
+        let mut remaining = &ibody[EROFS_XATTR_IBODY_HEADER_SIZE as usize..];
         let mut xattrs = Vec::new();
 
-        while remaining > 0 {
-            if remaining < 4 {
+        while !remaining.is_empty() {
+            if remaining.len() < 4 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "truncated xattr entry header",
                 ));
             }
 
-            let mut entry = [0u8; 4];
-            read_exact_at(&self.file, offset, &mut entry)?;
-
-            let name_len = entry[0] as usize;
-            let name_index = entry[1];
-            let value_len = u16::from_le_bytes([entry[2], entry[3]]) as usize;
+            let name_len = remaining[0] as usize;
+            let name_index = remaining[1];
+            let value_len = u16::from_le_bytes([remaining[2], remaining[3]]) as usize;
             let entry_size = 4 + name_len + value_len;
             let aligned_size = erofs_xattr_align(entry_size);
 
-            if aligned_size > remaining {
+            if aligned_size > remaining.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "xattr entry exceeds ibody size",
                 ));
             }
 
-            let mut suffix = vec![0u8; name_len];
-            read_exact_at(&self.file, offset + 4, &mut suffix)?;
-            let mut value = vec![0u8; value_len];
-            read_exact_at(&self.file, offset + 4 + name_len as u64, &mut value)?;
+            let suffix = &remaining[4..4 + name_len];
+            let value_slice = &remaining[4 + name_len..4 + name_len + value_len];
 
-            let name = match name_index {
-                EROFS_XATTR_INDEX_USER => [b"user.".as_slice(), suffix.as_slice()].concat(),
-                EROFS_XATTR_INDEX_TRUSTED => [b"trusted.".as_slice(), suffix.as_slice()].concat(),
-                EROFS_XATTR_INDEX_SECURITY => [b"security.".as_slice(), suffix.as_slice()].concat(),
+            let prefix: &[u8] = match name_index {
+                EROFS_XATTR_INDEX_USER => b"user.",
+                EROFS_XATTR_INDEX_TRUSTED => b"trusted.",
+                EROFS_XATTR_INDEX_SECURITY => b"security.",
                 other => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -795,9 +1109,13 @@ impl ErofsReader {
                 }
             };
 
-            xattrs.push((name, value));
-            offset += aligned_size as u64;
-            remaining -= aligned_size;
+            let mut name = Vec::with_capacity(prefix.len() + name_len);
+            name.extend_from_slice(prefix);
+            name.extend_from_slice(suffix);
+            let value = value_slice.to_vec();
+
+            xattrs.push(Xattr { name, value });
+            remaining = &remaining[aligned_size..];
         }
 
         Ok(xattrs)
@@ -878,11 +1196,11 @@ impl Read for ErofsFileDataReader {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-/// Append one EROFS directory entry using the image's canonical separator.
+/// Append one EROFS directory entry onto `path_buf` using the image's canonical separator.
 ///
 /// Image paths belong to the Linux guest namespace, so host-native path joining
 /// must not turn `/` into `\` when materialization runs on Windows.
-fn join_image_path(parent: &[u8], name: &[u8]) -> io::Result<Vec<u8>> {
+fn push_image_path_component(path_buf: &mut Vec<u8>, name: &[u8]) -> io::Result<()> {
     if name.is_empty() || name.contains(&b'/') || name.contains(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -890,13 +1208,11 @@ fn join_image_path(parent: &[u8], name: &[u8]) -> io::Result<Vec<u8>> {
         ));
     }
 
-    let mut path = Vec::with_capacity(parent.len() + usize::from(!parent.is_empty()) + name.len());
-    path.extend_from_slice(parent);
-    if !parent.is_empty() {
-        path.push(b'/');
+    if !path_buf.is_empty() {
+        path_buf.push(b'/');
     }
-    path.extend_from_slice(name);
-    Ok(path)
+    path_buf.extend_from_slice(name);
+    Ok(())
 }
 
 fn read_exact_at(file: &File, offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
@@ -1202,5 +1518,150 @@ mod tests {
         assert_eq!(alpha.size, b"shared".len() as u64);
         assert_eq!(reader.read_file("/alpha").expect("read alpha"), b"shared");
         assert_eq!(reader.read_file("/beta").expect("read beta"), b"shared");
+    }
+
+    #[test]
+    fn two_tier_page_cache_handles_cross_64k_boundary_and_large_xattrs() {
+        use crate::erofs::ErofsEntryKind;
+        use crate::tree::{DirectoryNode, SymlinkNode, Xattr};
+
+        let mut tree = FileTree::new();
+        let large_val = vec![b'V'; 700];
+        let mut opaque_dir = DirectoryNode::new(InodeMetadata {
+            mode: 0o755,
+            ..Default::default()
+        });
+        opaque_dir.xattrs.push(Xattr {
+            name: b"trusted.overlay.opaque".to_vec(),
+            value: b"y".to_vec(),
+        });
+        tree.insert(b"opaque", TreeNode::Directory(opaque_dir))
+            .expect("insert opaque dir");
+        tree.insert(
+            b"whiteout",
+            TreeNode::CharDevice(crate::tree::DeviceNode {
+                metadata: InodeMetadata::default(),
+                major: 0,
+                minor: 0,
+            }),
+        )
+        .expect("insert whiteout");
+
+        // Populate enough entries so metadata spans multiple 64 KiB pages and crosses boundaries.
+        let mut expected = Vec::new();
+        for i in 0..450u32 {
+            let p = format!("opaque/entry_{i:04}.bin");
+            let data = format!("payload-{i:04}-inline").into_bytes();
+            let xattrs = if i % 5 == 0 {
+                vec![Xattr {
+                    name: b"user.big_meta".to_vec(),
+                    value: large_val.clone(),
+                }]
+            } else {
+                Vec::new()
+            };
+            tree.insert(
+                p.as_bytes(),
+                TreeNode::RegularFile(RegularFileNode {
+                    id: RegularFileId::new(),
+                    metadata: InodeMetadata {
+                        mode: 0o644,
+                        ..Default::default()
+                    },
+                    xattrs,
+                    data: FileData::Memory(data.clone()),
+                    nlink: 1,
+                }),
+            )
+            .expect("insert regular file");
+            expected.push((p, data));
+        }
+        tree.insert(
+            b"opaque/sym",
+            TreeNode::Symlink(SymlinkNode {
+                metadata: InodeMetadata {
+                    mode: 0o777,
+                    ..Default::default()
+                },
+                target: b"entry_0000.bin".to_vec(),
+            }),
+        )
+        .expect("insert symlink");
+
+        let dir = tempdir().expect("tempdir");
+        let output = dir.path().join("multi_page.erofs");
+        write_erofs(&tree, &output).expect("write erofs");
+
+        let mut reader = ErofsReader::new(File::open(&output).expect("open")).expect("reader");
+        let opaque_info = reader.entry_info("/opaque").expect("opaque info");
+        assert_eq!(opaque_info.kind, ErofsEntryKind::Directory);
+        assert!(opaque_info.opaque);
+
+        let wo_info = reader.entry_info("/whiteout").expect("whiteout info");
+        assert_eq!(wo_info.kind, ErofsEntryKind::CharDevice);
+        assert!(wo_info.whiteout);
+
+        assert_eq!(
+            reader.read_link("/opaque/sym").expect("read link"),
+            b"entry_0000.bin"
+        );
+
+        let walked = reader.walk().expect("walk");
+        assert_eq!(walked.len(), 453);
+        assert!(
+            walked
+                .iter()
+                .any(|e| e.xattrs.iter().any(|x| x.value == large_val))
+        );
+
+        for (path, data) in expected.iter().step_by(11) {
+            assert_eq!(reader.read_file(path).expect("read file").as_slice(), data);
+        }
+        assert_eq!(
+            reader.read_file("/opaque/missing").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn multi_block_flat_plain_directory_lookup_and_walk() {
+        let mut tree = FileTree::new();
+        let mut expected = Vec::new();
+        // 400 entries in a single directory guarantees multi-block FLAT_PLAIN directory data.
+        for i in 0..400u32 {
+            let name = format!("bigdir/item_{i:04}_with_longer_name_for_multiblock");
+            let data = format!("v{i}").into_bytes();
+            tree.insert(
+                name.as_bytes(),
+                TreeNode::RegularFile(RegularFileNode {
+                    id: RegularFileId::new(),
+                    metadata: InodeMetadata {
+                        mode: 0o644,
+                        ..Default::default()
+                    },
+                    xattrs: Vec::new(),
+                    data: FileData::Memory(data.clone()),
+                    nlink: 1,
+                }),
+            )
+            .expect("insert");
+            expected.push((name, data));
+        }
+
+        let dir = tempdir().expect("tempdir");
+        let output = dir.path().join("multiblock_dir.erofs");
+        write_erofs(&tree, &output).expect("write erofs");
+
+        let mut reader = ErofsReader::new(File::open(&output).expect("open")).expect("reader");
+        let walked = reader.walk().expect("walk");
+        assert_eq!(walked.len(), 401);
+
+        for (path, data) in expected.iter().step_by(13) {
+            assert_eq!(reader.read_file(path).expect("read").as_slice(), data);
+        }
+        assert_eq!(
+            reader.read_file("/bigdir/nonexistent").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 }

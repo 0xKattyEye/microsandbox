@@ -1,7 +1,6 @@
 //! Reusable flat ext4 rootfs materialization from cached per-layer EROFS artifacts.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
 
 use sha2::{Digest as Sha2Digest, Sha256};
@@ -197,6 +196,7 @@ fn read_erofs_layer(path: &Path, spool: &mut DataSpool) -> std::io::Result<FileT
     root.xattrs = root_xattrs;
     let mut tree = FileTree { root };
     let mut hardlinks: HashMap<u32, (RegularFileId, FileData)> = HashMap::new();
+    let mut copy_buf = vec![0u8; 64 * 1024];
     reader.walk_entries_with_path_bytes::<std::io::Error, _>(|reader, path, entry| {
         let node = match entry.kind {
             ErofsEntryKind::RegularFile => {
@@ -204,23 +204,12 @@ fn read_erofs_layer(path: &Path, spool: &mut DataSpool) -> std::io::Result<FileT
                     (*id, data.clone())
                 } else {
                     let offset = spool.current_offset();
-                    let mut contents = reader.file_data_reader(entry.nid)?;
-                    let mut buffer = [0u8; 64 * 1024];
-                    let mut written = 0u64;
-                    loop {
-                        let len = contents.read(&mut buffer)?;
-                        if len == 0 {
-                            break;
-                        }
-                        spool.write_chunk(&buffer[..len])?;
-                        written += len as u64;
-                    }
-                    if written != entry.size {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "EROFS regular-file length changed while reconstructing layer",
-                        ));
-                    }
+                    let written = reader.copy_file_data_by_nid_with(
+                        entry.nid,
+                        entry.size,
+                        |chunk| spool.write_chunk(chunk),
+                        &mut copy_buf,
+                    )?;
                     let id = RegularFileId::new();
                     let data = spool.data_ref(offset, written);
                     hardlinks.insert(entry.nid, (id, data.clone()));

@@ -4,8 +4,7 @@
 //! (EROFS_INODE_CHUNK_BASED) referencing data in external layer blobs via
 //! device table entries. Directories and symlinks use standard flat layout.
 
-use std::collections::{BTreeMap, HashMap};
-use std::ffi::OsString;
+use std::collections::HashMap;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -33,6 +32,8 @@ use super::writer::{
 
 static ZEROS: [u8; 4096] = [0u8; 4096];
 
+const WRITER_BUF_CAPACITY: usize = 64 * 1024;
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -52,6 +53,8 @@ struct FsmetaInodePlan {
     parent_nid: u32,
     /// For chunk-based regular files: number of chunks.
     chunk_count: u32,
+    /// Cached `(device_id, start_block, file_size)` resolved once during planning.
+    file_source: Option<(u16, u32, u64)>,
 }
 
 struct FsmetaLayoutState {
@@ -118,6 +121,7 @@ pub fn write_fsmeta(
     let meta_blkaddr = (meta_start_byte / EROFS_BLKSIZ as u64) as u32;
 
     let mut state = FsmetaLayoutState::new(meta_blkaddr);
+    let mut current_path = PathBuf::with_capacity(256);
     plan_fsmeta_directory(
         &merged_tree.root,
         0,
@@ -125,7 +129,7 @@ pub fn write_fsmeta(
         true,
         provenance,
         layer_maps,
-        &PathBuf::new(),
+        &mut current_path,
     )?;
     state.root_nid = state.plans[0].nid;
 
@@ -137,7 +141,6 @@ pub fn write_fsmeta(
         output,
         &state,
         merged_tree,
-        provenance,
         layer_maps,
         fsmeta_blocks,
         num_devices,
@@ -151,14 +154,13 @@ fn write_fsmeta_image(
     output: &Path,
     state: &FsmetaLayoutState,
     merged_tree: &FileTree,
-    provenance: &HashMap<PathBuf, usize>,
     layer_maps: &[ErofsDataMap],
     fsmeta_blocks: u32,
     num_devices: usize,
     devt_slotoff: u32,
     _meta_blkaddr: u32,
 ) -> Result<(), ErofsError> {
-    let mut file = BufWriter::new(std::fs::File::create(output)?);
+    let mut file = BufWriter::with_capacity(WRITER_BUF_CAPACITY, std::fs::File::create(output)?);
 
     // Phase 1: Write device table.
     write_device_table(&mut file, layer_maps, fsmeta_blocks, devt_slotoff)?;
@@ -175,14 +177,7 @@ fn write_fsmeta_image(
     )?;
 
     // Phase 3: Write metadata (inodes + chunk indexes).
-    write_fsmeta_metadata(
-        &mut file,
-        state,
-        merged_tree,
-        provenance,
-        layer_maps,
-        data_start_block,
-    )?;
+    write_fsmeta_metadata(&mut file, state, merged_tree, data_start_block)?;
 
     // Phase 4: Write superblock.
     write_fsmeta_superblock(
@@ -242,7 +237,7 @@ fn plan_fsmeta_directory(
     is_root: bool,
     provenance: &HashMap<PathBuf, usize>,
     layer_maps: &[ErofsDataMap],
-    current_path: &Path,
+    current_path: &mut PathBuf,
 ) -> Result<u32, ErofsError> {
     let blksiz = EROFS_BLKSIZ as u64;
 
@@ -259,6 +254,7 @@ fn plan_fsmeta_directory(
         dir_data: None,
         parent_nid,
         chunk_count: 0,
+        file_source: None,
     });
     state.inode_count += 1;
 
@@ -298,35 +294,49 @@ fn plan_fsmeta_directory(
         dir_data: None,
         parent_nid: if is_root { nid } else { parent_nid },
         chunk_count: 0,
+        file_source: None,
     };
 
     let dir_nid = nid;
 
     // Plan children (depth-first).
-    let mut child_nids: BTreeMap<OsString, u32> = BTreeMap::new();
+    let mut child_nids: Vec<u32> = Vec::with_capacity(dir.entries.len());
     for (name, child) in &dir.entries {
-        let child_path = current_path.join(name);
         let child_nid = match child {
-            TreeNode::Directory(child_dir) => plan_fsmeta_directory(
-                child_dir,
-                dir_nid,
-                state,
-                false,
-                provenance,
-                layer_maps,
-                &child_path,
-            )?,
+            TreeNode::Directory(child_dir) => {
+                current_path.push(name);
+                let res = plan_fsmeta_directory(
+                    child_dir,
+                    dir_nid,
+                    state,
+                    false,
+                    provenance,
+                    layer_maps,
+                    current_path,
+                );
+                current_path.pop();
+                res?
+            }
             TreeNode::RegularFile(file) => {
                 *state.regular_file_link_counts.entry(file.id).or_insert(0) += 1;
                 if let Some(plan_idx) = state.regular_file_plans.get(&file.id) {
                     state.plans[*plan_idx].nid
                 } else {
-                    plan_fsmeta_regular_file(child, state, provenance, layer_maps, &child_path)?
+                    current_path.push(name);
+                    let res = plan_fsmeta_regular_file(
+                        child,
+                        state,
+                        provenance,
+                        layer_maps,
+                        current_path,
+                    );
+                    current_path.pop();
+                    res?
                 }
             }
             _ => plan_fsmeta_leaf_node(child, state)?,
         };
-        child_nids.insert(name.clone(), child_nid);
+        child_nids.push(child_nid);
     }
 
     // Serialize directory data with real NIDs.
@@ -335,6 +345,7 @@ fn plan_fsmeta_directory(
         dir_nid,
         state.plans[dir_plan_idx].parent_nid,
         &child_nids,
+        dir_data_size as usize,
     )?;
     state.plans[dir_plan_idx].dir_data = Some(dir_data);
 
@@ -364,19 +375,23 @@ fn plan_fsmeta_regular_file(
         dir_data: None,
         parent_nid: 0,
         chunk_count: 0,
+        file_source: None,
     });
     state.inode_count += 1;
 
     let xattrs = node_xattrs(node);
     let xattr_ibody_size = compute_xattr_ibody_size(xattrs)?;
 
-    // File size comes from the layer data map, not from the (stripped) tree
+    // File size and source block come from the layer data map, not from the (stripped) tree
     // node — strip_file_data() zeroes all in-memory data before merge.
-    let file_size = provenance
-        .get(file_path)
-        .and_then(|&layer_idx| layer_maps[layer_idx].file_blocks.get(file_path))
-        .map(|&(_, size)| size)
-        .unwrap_or(0);
+    let file_source = provenance.get(file_path).and_then(|&layer_idx| {
+        let device_id = (layer_idx + 1) as u16;
+        layer_maps[layer_idx]
+            .file_blocks
+            .get(file_path)
+            .map(|&(start_block, size)| (device_id, start_block, size))
+    });
+    let file_size = file_source.map(|(_, _, size)| size).unwrap_or(0);
 
     // Compute chunk count.
     let chunk_count = if file_size == 0 {
@@ -413,6 +428,7 @@ fn plan_fsmeta_regular_file(
         dir_data: None,
         parent_nid: 0,
         chunk_count,
+        file_source,
     };
     if let TreeNode::RegularFile(file) = node {
         state.regular_file_plans.insert(file.id, plan_idx);
@@ -441,6 +457,7 @@ fn plan_fsmeta_leaf_node(
         dir_data: None,
         parent_nid: 0,
         chunk_count: 0,
+        file_source: None,
     });
     state.inode_count += 1;
 
@@ -479,6 +496,7 @@ fn plan_fsmeta_leaf_node(
         dir_data: None,
         parent_nid: 0,
         chunk_count: 0,
+        file_source: None,
     };
 
     Ok(nid)
@@ -591,8 +609,6 @@ fn write_fsmeta_metadata(
     file: &mut (impl Write + Seek),
     state: &FsmetaLayoutState,
     merged_tree: &FileTree,
-    provenance: &HashMap<PathBuf, usize>,
-    layer_maps: &[ErofsDataMap],
     data_start_block: u32,
 ) -> Result<(), ErofsError> {
     let mut meta_cursor = state.meta_blkaddr as u64 * EROFS_BLKSIZ as u64;
@@ -603,11 +619,8 @@ fn write_fsmeta_metadata(
         state,
         &TreeNode::Directory(clone_dir_shell(&merged_tree.root)),
         &merged_tree.root,
-        provenance,
-        layer_maps,
         data_start_block,
         &mut 0,
-        &PathBuf::new(),
         &mut meta_cursor,
     )
 }
@@ -618,11 +631,8 @@ fn write_fsmeta_inode(
     state: &FsmetaLayoutState,
     node: &TreeNode,
     real_dir: &DirectoryNode,
-    provenance: &HashMap<PathBuf, usize>,
-    layer_maps: &[ErofsDataMap],
     data_start_block: u32,
     plan_idx: &mut usize,
-    current_path: &Path,
     meta_cursor: &mut u64,
 ) -> Result<(), ErofsError> {
     let blksiz = EROFS_BLKSIZ as u64;
@@ -650,7 +660,7 @@ fn write_fsmeta_inode(
     // i_nb = 0
     inode[6..8].copy_from_slice(&0u16.to_le_bytes());
 
-    // i_size — for regular files, the size comes from the layer data map
+    // i_size — for regular files, the size was cached during planning
     // because strip_file_data() zeroes the in-memory data before merge.
     let i_size: u64 = match node {
         TreeNode::Directory(_) => {
@@ -660,11 +670,7 @@ fn write_fsmeta_inode(
                 0
             }
         }
-        TreeNode::RegularFile(_) => provenance
-            .get(current_path)
-            .and_then(|&layer_idx| layer_maps[layer_idx].file_blocks.get(current_path))
-            .map(|&(_, size)| size)
-            .unwrap_or(0),
+        TreeNode::RegularFile(_) => plan.file_source.map(|(_, _, size)| size).unwrap_or(0),
         TreeNode::Symlink(s) => s.target.len() as u64,
         _ => 0,
     };
@@ -713,13 +719,7 @@ fn write_fsmeta_inode(
             && plan.chunk_count > 0
             && let TreeNode::RegularFile(_) = node
         {
-            write_chunk_indexes(
-                &mut tracked,
-                current_path,
-                provenance,
-                layer_maps,
-                plan.chunk_count,
-            )?;
+            write_chunk_indexes(&mut tracked, plan.file_source, plan.chunk_count)?;
         }
 
         // For non-chunk inodes: write inline tail data.
@@ -745,8 +745,7 @@ fn write_fsmeta_inode(
 
     // Recurse into children for directories.
     if let TreeNode::Directory(_) = node {
-        for (name, child) in &real_dir.entries {
-            let child_path = current_path.join(name);
+        for child in real_dir.entries.values() {
             match child {
                 TreeNode::Directory(child_dir) => {
                     write_fsmeta_inode(
@@ -754,26 +753,13 @@ fn write_fsmeta_inode(
                         state,
                         child,
                         child_dir,
-                        provenance,
-                        layer_maps,
                         data_start_block,
                         plan_idx,
-                        &child_path,
                         meta_cursor,
                     )?;
                 }
                 _ => {
-                    write_fsmeta_leaf(
-                        file,
-                        state,
-                        child,
-                        provenance,
-                        layer_maps,
-                        data_start_block,
-                        plan_idx,
-                        &child_path,
-                        meta_cursor,
-                    )?;
+                    write_fsmeta_leaf(file, state, child, data_start_block, plan_idx, meta_cursor)?;
                 }
             }
         }
@@ -787,11 +773,8 @@ fn write_fsmeta_leaf(
     file: &mut (impl Write + Seek),
     state: &FsmetaLayoutState,
     node: &TreeNode,
-    provenance: &HashMap<PathBuf, usize>,
-    layer_maps: &[ErofsDataMap],
     data_start_block: u32,
     plan_idx: &mut usize,
-    current_path: &Path,
     meta_cursor: &mut u64,
 ) -> Result<(), ErofsError> {
     let blksiz = EROFS_BLKSIZ as u64;
@@ -837,14 +820,10 @@ fn write_fsmeta_leaf(
 
     inode[6..8].copy_from_slice(&0u16.to_le_bytes());
 
-    // i_size — regular file sizes come from the layer data map; the tree
+    // i_size — regular file sizes were cached during planning; the tree
     // data was stripped before merge so f.data.len() is always zero here.
     let i_size: u64 = match node {
-        TreeNode::RegularFile(_) => provenance
-            .get(current_path)
-            .and_then(|&layer_idx| layer_maps[layer_idx].file_blocks.get(current_path))
-            .map(|&(_, size)| size)
-            .unwrap_or(0),
+        TreeNode::RegularFile(_) => plan.file_source.map(|(_, _, size)| size).unwrap_or(0),
         _ => node_data_size(node),
     };
     inode[8..16].copy_from_slice(&i_size.to_le_bytes());
@@ -885,13 +864,7 @@ fn write_fsmeta_leaf(
 
         // For chunk-based regular files: write chunk index array.
         if plan.data_layout == EROFS_INODE_CHUNK_BASED && plan.chunk_count > 0 {
-            write_chunk_indexes(
-                &mut tracked,
-                current_path,
-                provenance,
-                layer_maps,
-                plan.chunk_count,
-            )?;
+            write_chunk_indexes(&mut tracked, plan.file_source, plan.chunk_count)?;
         }
 
         // For non-chunk inodes with inline tail.
@@ -908,26 +881,22 @@ fn write_fsmeta_leaf(
     Ok(())
 }
 
-/// Write chunk index entries for a regular file.
+/// Write chunk index entries for a regular file, coalescing small arrays into a stack buffer.
 fn write_chunk_indexes(
     file: &mut impl Write,
-    file_path: &Path,
-    provenance: &HashMap<PathBuf, usize>,
-    layer_maps: &[ErofsDataMap],
+    file_source: Option<(u16, u32, u64)>,
     chunk_count: u32,
 ) -> Result<(), ErofsError> {
-    let source = provenance.get(file_path).and_then(|&layer_idx| {
-        let device_id = (layer_idx + 1) as u16;
-        layer_maps[layer_idx]
-            .file_blocks
-            .get(file_path)
-            .map(|&(start_block, _size)| (device_id, start_block))
-    });
+    const BATCH_CHUNKS: usize = 64;
+    let mut buf = [0u8; BATCH_CHUNKS * EROFS_CHUNK_INDEX_SIZE as usize];
+    let mut buffered = 0usize;
 
     for chunk_idx in 0..chunk_count {
-        let mut entry = [0u8; EROFS_CHUNK_INDEX_SIZE as usize];
+        let off = buffered * EROFS_CHUNK_INDEX_SIZE as usize;
+        let entry = &mut buf[off..off + EROFS_CHUNK_INDEX_SIZE as usize];
+        entry.fill(0);
 
-        if let Some((device_id, start_block)) = source {
+        if let Some((device_id, start_block, _)) = file_source {
             if start_block == EROFS_NULL_ADDR {
                 entry[4..8].copy_from_slice(&EROFS_NULL_ADDR.to_le_bytes());
             } else {
@@ -938,9 +907,15 @@ fn write_chunk_indexes(
             entry[4..8].copy_from_slice(&EROFS_NULL_ADDR.to_le_bytes());
         }
 
-        file.write_all(&entry)?;
+        buffered += 1;
+        if buffered == BATCH_CHUNKS {
+            file.write_all(&buf[..buffered * EROFS_CHUNK_INDEX_SIZE as usize])?;
+            buffered = 0;
+        }
     }
-
+    if buffered > 0 {
+        file.write_all(&buf[..buffered * EROFS_CHUNK_INDEX_SIZE as usize])?;
+    }
     Ok(())
 }
 
@@ -953,7 +928,7 @@ fn write_fsmeta_superblock(
     layer_maps: &[ErofsDataMap],
 ) -> Result<(), ErofsError> {
     file.seek(SeekFrom::Start(0))?;
-    file.write_all(&[0u8; EROFS_SUPER_OFFSET as usize])?;
+    file.write_all(&ZEROS[..EROFS_SUPER_OFFSET as usize])?;
 
     let mut sb = [0u8; EROFS_SUPERBLOCK_SIZE as usize];
 
@@ -1015,7 +990,7 @@ fn write_fsmeta_superblock(
     // This includes the superblock AND any device table entries that live
     // in block 0, so we must reconstruct the on-disk bytes here, not just
     // a zero-filled scratch buffer.
-    let mut block = vec![0u8; EROFS_BLKSIZ as usize];
+    let mut block = [0u8; EROFS_BLKSIZ as usize];
     block
         [EROFS_SUPER_OFFSET as usize..EROFS_SUPER_OFFSET as usize + EROFS_SUPERBLOCK_SIZE as usize]
         .copy_from_slice(&sb);
@@ -1176,5 +1151,99 @@ mod tests {
         assert_eq!(beta.nlink, 2);
         assert_eq!(alpha.size, content.len() as u64);
         assert_eq!(alpha.data_layout, super::EROFS_INODE_CHUNK_BASED);
+    }
+
+    #[test]
+    fn write_fsmeta_writes_multi_batch_chunk_indexes_across_layers() {
+        let output_dir = tempdir().expect("tempdir");
+        let mut merged_tree = FileTree::new();
+        let mut provenance = HashMap::new();
+        let mut layer_maps = Vec::new();
+
+        for layer_idx in 0..2usize {
+            let mut lt = FileTree::new();
+            // 70 chunks = 280 KiB (> BATCH_CHUNKS = 64 and > 512 B stack xattr buffer).
+            let size = 70 * super::EROFS_BLKSIZ as usize;
+            let payload = vec![(layer_idx as u8).wrapping_add(b'A'); size];
+            let rel_path = format!("layer{layer_idx}/large.bin");
+            lt.insert(
+                rel_path.as_bytes(),
+                regular_file_with_id(&payload, RegularFileId::new()),
+            )
+            .expect("insert large file");
+            // Nested symlink + xattr > 512 B on a directory.
+            lt.insert(
+                format!("layer{layer_idx}/sym").as_bytes(),
+                TreeNode::Symlink(SymlinkNode {
+                    metadata: InodeMetadata {
+                        mode: 0o777,
+                        ..Default::default()
+                    },
+                    target: b"large.bin".to_vec(),
+                }),
+            )
+            .expect("insert symlink");
+            let layer_path = output_dir.path().join(format!("layer{layer_idx}.erofs"));
+            let dm = write_erofs(&lt, &layer_path).expect("write layer");
+            let start_block = dm
+                .file_blocks
+                .get(&PathBuf::from(&rel_path))
+                .map(|(b, _)| *b)
+                .expect("file block");
+            layer_maps.push(dm);
+
+            let id = RegularFileId::new();
+            merged_tree
+                .insert(rel_path.as_bytes(), regular_file_with_id(&[], id))
+                .expect("insert merged");
+            merged_tree
+                .insert(
+                    format!("layer{layer_idx}/sym").as_bytes(),
+                    TreeNode::Symlink(SymlinkNode {
+                        metadata: InodeMetadata {
+                            mode: 0o777,
+                            ..Default::default()
+                        },
+                        target: b"large.bin".to_vec(),
+                    }),
+                )
+                .expect("insert merged symlink");
+            provenance.insert(PathBuf::from(&rel_path), layer_idx);
+
+            // Verify the layer's data block address matches the chunk index table we write below.
+            let _ = start_block;
+        }
+
+        let fsmeta_output = output_dir.path().join("fsmeta.erofs");
+        write_fsmeta(&merged_tree, &provenance, &layer_maps, &fsmeta_output).expect("write fsmeta");
+
+        let raw = std::fs::read(&fsmeta_output).expect("read fsmeta bytes");
+        let mut reader =
+            ErofsReader::new(File::open(&fsmeta_output).expect("open fsmeta")).expect("reader");
+        let info0 = reader.inode_debug_info("/layer0/large.bin").expect("l0");
+        let info1 = reader.inode_debug_info("/layer1/large.bin").expect("l1");
+        assert_eq!(info0.size, 70 * super::EROFS_BLKSIZ as u64);
+        assert_eq!(info1.size, 70 * super::EROFS_BLKSIZ as u64);
+
+        // Decode chunk indexes directly from on-disk fsmeta inode slots and verify device_id + block.
+        let meta_base = 4096u64;
+        for (layer_idx, info) in [(0u16, info0), (1u16, info1)] {
+            let expected_start = layer_maps[layer_idx as usize]
+                .file_blocks
+                .get(&PathBuf::from(format!("layer{layer_idx}/large.bin")))
+                .expect("dm")
+                .0;
+            let inode_off = (meta_base + info.nid as u64 * 32) as usize;
+            let chunks_off = inode_off + 64; // no xattrs on this regular file
+            for c in 0..70u32 {
+                let e = &raw[chunks_off + c as usize * 8..chunks_off + (c as usize + 1) * 8];
+                let dev = u16::from_le_bytes([e[2], e[3]]);
+                let blk = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
+                assert_eq!(dev, layer_idx + 1);
+                assert_eq!(blk, expected_start + c);
+            }
+        }
+        assert_eq!(reader.read_link("/layer0/sym").expect("sym0"), b"large.bin");
+        assert_eq!(reader.read_link("/layer1/sym").expect("sym1"), b"large.bin");
     }
 }

@@ -1,5 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
-use std::ffi::OsString;
+use std::collections::HashMap;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -21,6 +20,12 @@ use super::format::{
 
 /// Stack-allocated zero buffer for padding writes (avoids heap allocation per pad).
 static ZEROS: [u8; 4096] = [0u8; 4096];
+
+/// Buffered writer capacity for EROFS image emission (64 KiB reduces write syscalls).
+const WRITER_BUF_CAPACITY: usize = 64 * 1024;
+
+/// Stack coalescing buffer size for inline xattr bodies.
+const XATTR_COALESCE_BUF_SIZE: usize = 512;
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -147,7 +152,7 @@ impl<W: Write> Write for CursorTrackingWriter<'_, W> {
 //--------------------------------------------------------------------------------------------------
 
 pub fn write_erofs(tree: &FileTree, output: &Path) -> Result<ErofsDataMap, ErofsError> {
-    let mut file = BufWriter::new(std::fs::File::create(output)?);
+    let mut file = BufWriter::with_capacity(WRITER_BUF_CAPACITY, std::fs::File::create(output)?);
     let mut state = LayoutState::new();
 
     // Phase 1+2: Plan layout and assign NIDs.
@@ -312,31 +317,42 @@ pub(super) fn decide_data_layout(
 pub(super) fn compute_dir_data_size(dir: &DirectoryNode) -> u32 {
     // Total entries = 2 (. and ..) + number of children
     let entry_count = 2 + dir.entries.len();
+    let blksiz = EROFS_BLKSIZ as usize;
+    let dirent_size = EROFS_DIRENT_SIZE as usize;
 
-    // Collect all names to determine block packing
+    // Fast path: if all entries fit in a single block, sorting is unnecessary.
+    let single_block_dirents = entry_count * dirent_size;
+    let single_block_names: usize = 1
+        + 2
+        + dir
+            .entries
+            .keys()
+            .map(|k| os_str_bytes(k).len())
+            .sum::<usize>();
+    let single_block_total = single_block_dirents + single_block_names;
+    if single_block_total <= blksiz {
+        return single_block_total as u32;
+    }
+
+    // Multi-block directory: collect and sort names in byte order to determine block packing.
     let mut names: Vec<&[u8]> = Vec::with_capacity(entry_count);
     names.push(b".");
     names.push(b"..");
     for name in dir.entries.keys() {
         names.push(os_str_bytes(name));
     }
-    // EROFS requires dirents sorted by name in byte order.
-    names.sort();
+    names.sort_unstable();
 
-    // Pack entries into blocks. Each block is EROFS_BLKSIZ bytes.
-    // Block layout: dirents first, then names.
-    let blksiz = EROFS_BLKSIZ as usize;
     let mut total_size = 0usize;
     let mut idx = 0;
 
     while idx < names.len() {
-        // Figure out how many entries fit in this block
         let mut block_entries = 0;
         let mut dirent_area = 0usize;
         let mut name_area = 0usize;
 
         for name in &names[idx..] {
-            let new_dirent_area = (block_entries + 1) * EROFS_DIRENT_SIZE as usize;
+            let new_dirent_area = (block_entries + 1) * dirent_size;
             let new_name_area = name_area + name.len();
             if new_dirent_area + new_name_area > blksiz {
                 break;
@@ -347,16 +363,12 @@ pub(super) fn compute_dir_data_size(dir: &DirectoryNode) -> u32 {
         }
 
         if block_entries == 0 {
-            // Single entry that's too big shouldn't happen for reasonable names
             block_entries = 1;
             name_area = names[idx].len();
-            dirent_area = EROFS_DIRENT_SIZE as usize;
+            dirent_area = dirent_size;
         }
 
         let used = dirent_area + name_area;
-        // Last block: size is the used portion (not padded to block boundary for inline)
-        // But for data blocks, we pad. We'll track the actual used size.
-        // For sizing purposes, non-last blocks are full blocks.
         if idx + block_entries < names.len() {
             total_size += blksiz;
         } else {
@@ -385,50 +397,51 @@ pub(super) fn serialize_dir_blocks(
     dir: &DirectoryNode,
     own_nid: u32,
     parent_nid: u32,
-    child_nids: &BTreeMap<OsString, u32>,
+    child_nids: &[u32],
+    expected_size: usize,
 ) -> Result<Vec<u8>, ErofsError> {
-    struct DirEntryInfo {
-        name: Vec<u8>,
+    struct DirEntryInfo<'a> {
+        name: &'a [u8],
         nid: u64,
         file_type: u8,
     }
 
-    let mut entries: Vec<DirEntryInfo> = Vec::new();
+    let entry_count = 2 + dir.entries.len();
+    let mut entries: Vec<DirEntryInfo<'_>> = Vec::with_capacity(entry_count);
 
     entries.push(DirEntryInfo {
-        name: b".".to_vec(),
+        name: b".",
         nid: own_nid as u64,
         file_type: format::EROFS_FT_DIR,
     });
     entries.push(DirEntryInfo {
-        name: b"..".to_vec(),
+        name: b"..",
         nid: parent_nid as u64,
         file_type: format::EROFS_FT_DIR,
     });
 
-    for (name, child) in &dir.entries {
-        let nid = *child_nids.get(name).expect("child NID not found") as u64;
+    for ((name, child), &nid) in dir.entries.iter().zip(child_nids.iter()) {
         entries.push(DirEntryInfo {
-            name: os_str_bytes(name).to_vec(),
-            nid,
+            name: os_str_bytes(name),
+            nid: nid as u64,
             file_type: dirent_file_type(child),
         });
     }
 
     // EROFS requires dirents sorted by name in byte order (memcmp).
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries.sort_unstable_by(|a, b| a.name.cmp(b.name));
 
     let blksiz = EROFS_BLKSIZ as usize;
-    let mut result = Vec::new();
+    let dirent_size = EROFS_DIRENT_SIZE as usize;
+    let mut result = Vec::with_capacity(expected_size);
     let mut idx = 0;
 
     while idx < entries.len() {
-        // Determine how many entries fit in this block
         let mut block_entries = 0usize;
         let mut name_total = 0usize;
 
         for entry in &entries[idx..] {
-            let new_dirent_area = (block_entries + 1) * EROFS_DIRENT_SIZE as usize;
+            let new_dirent_area = (block_entries + 1) * dirent_size;
             let new_name_total = name_total + entry.name.len();
             if new_dirent_area + new_name_total > blksiz {
                 break;
@@ -442,44 +455,38 @@ pub(super) fn serialize_dir_blocks(
             name_total = entries[idx].name.len();
         }
 
-        let dirent_area_size = block_entries * EROFS_DIRENT_SIZE as usize;
+        let dirent_area_size = block_entries * dirent_size;
         let is_last_block = idx + block_entries >= entries.len();
+        let block_len = if is_last_block {
+            dirent_area_size + name_total
+        } else {
+            blksiz
+        };
 
-        // Build this block
-        let mut block = vec![
-            0u8;
-            if is_last_block {
-                dirent_area_size + name_total
-            } else {
-                blksiz
-            }
-        ];
+        // Write block directly into pre-sized tail of `result` (avoids per-block Vec + copy).
+        let block_start = result.len();
+        result.resize(block_start + block_len, 0);
+        let block = &mut result[block_start..];
 
-        // Write dirents
         let mut name_offset = dirent_area_size;
         for i in 0..block_entries {
             let e = &entries[idx + i];
-            let dirent_off = i * EROFS_DIRENT_SIZE as usize;
+            let dirent_off = i * dirent_size;
 
-            // nid: u64 at offset 0
             block[dirent_off..dirent_off + 8].copy_from_slice(&e.nid.to_le_bytes());
-            // nameoff: u16 at offset 8
             block[dirent_off + 8..dirent_off + 10]
                 .copy_from_slice(&(name_offset as u16).to_le_bytes());
-            // file_type: u8 at offset 10
             block[dirent_off + 10] = e.file_type;
-            // reserved: u8 at offset 11
-            block[dirent_off + 11] = 0;
+            // reserved byte at offset 11 is already 0
 
-            // Write name
-            block[name_offset..name_offset + e.name.len()].copy_from_slice(&e.name);
+            block[name_offset..name_offset + e.name.len()].copy_from_slice(e.name);
             name_offset += e.name.len();
         }
 
-        result.extend_from_slice(&block);
         idx += block_entries;
     }
 
+    debug_assert_eq!(result.len(), expected_size);
     Ok(result)
 }
 
@@ -612,15 +619,15 @@ fn plan_directory(
     let dir_nid = nid;
 
     // Now plan children (depth-first)
-    let mut child_nids: BTreeMap<OsString, u32> = BTreeMap::new();
+    let mut child_nids: Vec<u32> = Vec::with_capacity(dir.entries.len());
 
-    for (name, child) in &dir.entries {
+    for child in dir.entries.values() {
         let child_nid = match child {
             TreeNode::Directory(child_dir) => plan_directory(child_dir, dir_nid, state, false)?,
             TreeNode::RegularFile(file) => plan_regular_file(child, file.id, state)?,
             _ => plan_leaf_node(child, state)?,
         };
-        child_nids.insert(name.clone(), child_nid);
+        child_nids.push(child_nid);
     }
 
     // Now serialize directory data with real NIDs
@@ -629,6 +636,7 @@ fn plan_directory(
         dir_nid,
         state.plans[dir_plan_idx].parent_nid,
         &child_nids,
+        dir_data_size as usize,
     )?;
     state.plans[dir_plan_idx].dir_data = Some(dir_data);
 
@@ -765,14 +773,14 @@ fn write_data_blocks(
     file.seek(SeekFrom::Start(data_area_start))?;
     let mut data_cursor = data_area_start;
 
-    let current_path = PathBuf::new();
+    let mut current_path = PathBuf::with_capacity(256);
     write_data_for_tree(
         file,
         state,
         &tree.root,
         data_start_block,
         &mut 0,
-        &current_path,
+        &mut current_path,
         data_map,
         &mut data_cursor,
     )?;
@@ -787,7 +795,7 @@ fn write_data_for_tree(
     dir: &DirectoryNode,
     data_start_block: u32,
     plan_idx: &mut usize,
-    current_path: &Path,
+    current_path: &mut PathBuf,
     data_map: &mut HashMap<PathBuf, (u32, u64)>,
     data_cursor: &mut u64,
 ) -> Result<(), ErofsError> {
@@ -817,19 +825,20 @@ fn write_data_for_tree(
 
     // Recurse into children in BTreeMap order
     for (name, child) in &dir.entries {
-        let child_path = current_path.join(name);
         match child {
             TreeNode::Directory(child_dir) => {
+                current_path.push(name);
                 write_data_for_tree(
                     file,
                     state,
                     child_dir,
                     data_start_block,
                     plan_idx,
-                    &child_path,
+                    current_path,
                     data_map,
                     data_cursor,
                 )?;
+                current_path.pop();
             }
             TreeNode::RegularFile(f) => {
                 let child_plan_idx = *state
@@ -842,14 +851,16 @@ fn write_data_for_tree(
                     *plan_idx += 1;
                 }
 
+                current_path.push(name);
                 // Record block address for this file in the data map.
                 if child_plan.data_block_start != EROFS_NULL_ADDR {
                     let abs_block = data_start_block + child_plan.data_block_start;
-                    data_map.insert(child_path, (abs_block, f.data.len() as u64));
+                    data_map.insert(current_path.clone(), (abs_block, f.data.len() as u64));
                 } else {
                     // Empty file — record with NULL_ADDR.
-                    data_map.insert(child_path, (EROFS_NULL_ADDR, 0));
+                    data_map.insert(current_path.clone(), (EROFS_NULL_ADDR, 0));
                 }
+                current_path.pop();
 
                 if first_visit && child_plan.data_block_count > 0 {
                     let abs_block = data_start_block + child_plan.data_block_start;
@@ -954,7 +965,7 @@ pub(super) fn clone_dir_shell(dir: &DirectoryNode) -> DirectoryNode {
                 value: x.value.clone(),
             })
             .collect(),
-        entries: BTreeMap::new(),
+        entries: std::collections::BTreeMap::new(),
     }
 }
 
@@ -1221,6 +1232,33 @@ fn write_metadata_for_leaf(
 }
 
 pub(super) fn write_xattr_ibody(file: &mut impl Write, xattrs: &[Xattr]) -> Result<(), ErofsError> {
+    let total_size = compute_xattr_ibody_size(xattrs)? as usize;
+    if total_size <= XATTR_COALESCE_BUF_SIZE {
+        let mut buf = [0u8; XATTR_COALESCE_BUF_SIZE];
+        let mut pos = EROFS_XATTR_IBODY_HEADER_SIZE as usize;
+
+        for xattr in xattrs {
+            let (prefix_idx, suffix) =
+                xattr_prefix_index(&xattr.name).ok_or(ErofsError::UnsupportedXattrPrefix)?;
+            buf[pos] = suffix.len() as u8;
+            buf[pos + 1] = prefix_idx;
+            buf[pos + 2..pos + 4].copy_from_slice(&(xattr.value.len() as u16).to_le_bytes());
+            pos += 4;
+            buf[pos..pos + suffix.len()].copy_from_slice(suffix);
+            pos += suffix.len();
+            buf[pos..pos + xattr.value.len()].copy_from_slice(&xattr.value);
+            pos += xattr.value.len();
+            let aligned = erofs_xattr_align(4 + suffix.len() + xattr.value.len());
+            let pad = aligned - (4 + suffix.len() + xattr.value.len());
+            if pad > 0 {
+                buf[pos..pos + pad].copy_from_slice(&ZEROS[..pad]);
+                pos += pad;
+            }
+        }
+        file.write_all(&buf[..pos])?;
+        return Ok(());
+    }
+
     // Write the ibody header (12 bytes)
     // h_name_filter: u32 = 0, h_shared_count: u8 = 0, reserved: [u8; 7] = 0
     let header = [0u8; EROFS_XATTR_IBODY_HEADER_SIZE as usize];
@@ -1260,7 +1298,7 @@ fn write_superblock(file: &mut (impl Write + Seek), state: &LayoutState) -> Resu
 
     // First, ensure the file has at least the first block zeroed (boot sector area)
     file.seek(SeekFrom::Start(0))?;
-    file.write_all(&[0u8; EROFS_SUPER_OFFSET as usize])?;
+    file.write_all(&ZEROS[..EROFS_SUPER_OFFSET as usize])?;
 
     // Compute total blocks
     let meta_end = align_to_block(state.current_meta_offset);
@@ -1321,13 +1359,8 @@ fn write_superblock(file: &mut (impl Write + Seek), state: &LayoutState) -> Resu
     // dirblkbits at offset 0x5A
     sb[0x5A] = 0;
 
-    // Now compute CRC32C over the entire superblock block with checksum field zeroed
-    // The superblock block starts at offset 0 and is EROFS_BLKSIZ bytes.
-    // But the superblock starts at EROFS_SUPER_OFFSET within that block.
-    // CRC is over bytes from EROFS_SUPER_OFFSET to end of the superblock block.
-
-    // Build the full block
-    let mut block = vec![0u8; EROFS_BLKSIZ as usize];
+    // Build the full block on the stack (avoids 4 KiB heap allocation).
+    let mut block = [0u8; EROFS_BLKSIZ as usize];
     block
         [EROFS_SUPER_OFFSET as usize..EROFS_SUPER_OFFSET as usize + EROFS_SUPERBLOCK_SIZE as usize]
         .copy_from_slice(&sb);
@@ -1345,8 +1378,9 @@ fn write_superblock(file: &mut (impl Write + Seek), state: &LayoutState) -> Resu
     file.write_all(&sb)?;
 
     // Pad the rest of block 0 with zeros (up to EROFS_BLKSIZ)
-    let remaining = EROFS_BLKSIZ as u64 - EROFS_SUPER_OFFSET - EROFS_SUPERBLOCK_SIZE as u64;
-    file.write_all(&vec![0u8; remaining as usize])?;
+    let remaining =
+        (EROFS_BLKSIZ as u64 - EROFS_SUPER_OFFSET - EROFS_SUPERBLOCK_SIZE as u64) as usize;
+    file.write_all(&ZEROS[..remaining])?;
 
     Ok(())
 }
