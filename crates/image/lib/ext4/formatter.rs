@@ -1,5 +1,7 @@
 use std::collections::HashMap;
-use std::io::{self, BufWriter, SeekFrom, Write};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::ops::Deref;
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
@@ -20,9 +22,9 @@ use super::format::{
 };
 use super::layout::{
     GroupDescStats, GroupGeometry, MAX_BLOCKS, RESERVED_GDT_BLOCKS, bitmap_checksum,
-    build_block_bitmap_base, build_group_descriptor, build_inode_bitmap_base, count_used_bits,
-    dir_block_checksum, inode_checksum, put_be32, put_le16, put_le32, superblock_checksum,
-    write_backup_superblock_at, write_gdt_at,
+    build_group_descriptor, count_used_bits, dir_block_checksum, fill_block_bitmap_base_into,
+    fill_inode_bitmap_base_into, inode_checksum, put_be32, put_le16, put_le32, set_bit_range,
+    superblock_checksum, write_backup_superblock_at, write_gdt_at,
 };
 use super::resize_inode::write_resize_inode;
 use crate::crc32c;
@@ -178,7 +180,8 @@ struct FsStats {
 }
 
 struct BitmapPlan {
-    block_extents: Vec<(u64, u32)>,
+    /// Per-group `(relative_start_block, block_count)` extents bucketed in a single O(E) pass.
+    group_block_extents: Vec<Vec<(u32, u32)>>,
     max_used_inode: u32,
     group_used_dirs: Vec<u32>,
 }
@@ -200,7 +203,7 @@ struct NodePlan {
     links_count: u32,
     kind: NodeKind,
     block_count: u32,
-    data_extents: Vec<AllocatedExtent>,
+    data_extents: SmallExtents,
     extent_tree_block: Option<u64>,
     xattrs: Vec<Xattr>,
     inline_xattrs: Option<Vec<u8>>,
@@ -213,6 +216,64 @@ struct AllocatedExtent {
     physical_start: u64,
     block_count: u32,
 }
+
+/// Inline single-extent storage avoiding per-file heap `Vec` allocations
+/// for the common case of single-extent or empty nodes.
+#[derive(Clone, Debug)]
+enum SmallExtents {
+    Empty,
+    One(AllocatedExtent),
+    Many(Vec<AllocatedExtent>),
+}
+
+impl SmallExtents {
+    fn from_vec(extents: Vec<AllocatedExtent>) -> Self {
+        match extents.len() {
+            0 => Self::Empty,
+            1 => Self::One(extents[0]),
+            _ => Self::Many(extents),
+        }
+    }
+}
+
+impl Deref for SmallExtents {
+    type Target = [AllocatedExtent];
+
+    #[inline]
+    fn deref(&self) -> &[AllocatedExtent] {
+        match self {
+            Self::Empty => &[],
+            Self::One(extent) => std::slice::from_ref(extent),
+            Self::Many(extents) => extents.as_slice(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, _bytes: &[u8]) {
+        unreachable!("FxHasher in ext4 formatter only hashes u64 inode ids");
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ i).wrapping_mul(FX_K);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 #[derive(Clone, Copy)]
 enum TreeEncodingMode {
@@ -229,7 +290,7 @@ struct DraftDirectory {
 struct DraftContext<'a> {
     next_inode: &'a mut u32,
     plans: &'a mut Vec<NodePlan>,
-    hardlinks: &'a mut HashMap<RegularFileId, (u32, usize)>,
+    hardlinks: &'a mut FxHashMap<RegularFileId, (u32, usize)>,
     encoding_mode: TreeEncodingMode,
 }
 
@@ -247,6 +308,7 @@ struct DirEntrySpec {
 
 struct DataAllocator {
     regions: Vec<(u64, u32)>,
+    next_region: usize,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -483,6 +545,7 @@ impl Layout {
         self.geometry().group_block_bitmap_block(group)
     }
 
+    #[cfg(test)]
     fn group_inode_bitmap_block(&self, group: u32) -> u64 {
         self.geometry().group_inode_bitmap_block(group)
     }
@@ -579,25 +642,46 @@ impl Layout {
 
 impl BitmapPlan {
     fn new(layout: &Layout, plans: &[NodePlan]) -> Self {
-        let mut block_extents = Vec::new();
+        let num_groups = layout.num_groups as usize;
+        let mut group_block_extents: Vec<Vec<(u32, u32)>> =
+            (0..num_groups).map(|_| Vec::new()).collect();
+
+        let mut push_extent = |start: u64, len: u32| {
+            if len == 0 {
+                return;
+            }
+            let mut cur = start;
+            let mut rem = u64::from(len);
+            while rem > 0 {
+                let group = (cur / u64::from(EXT4_BLOCKS_PER_GROUP)) as usize;
+                let group_start = (group as u64) * u64::from(EXT4_BLOCKS_PER_GROUP);
+                let group_end = group_start + u64::from(EXT4_BLOCKS_PER_GROUP);
+                let seg_end = (cur + rem).min(group_end);
+                let seg_len = (seg_end - cur) as u32;
+                group_block_extents[group].push(((cur - group_start) as u32, seg_len));
+                cur = seg_end;
+                rem -= u64::from(seg_len);
+            }
+        };
+
         if let Some(block) = layout.resize_inode_block {
-            block_extents.push((block, 1));
+            push_extent(block, 1);
         }
-        block_extents.push((
+        push_extent(
             layout.first_data_block,
             (layout.journal_start_block - layout.first_data_block) as u32,
-        ));
-        block_extents.push((layout.journal_start_block, layout.journal_blocks));
+        );
+        push_extent(layout.journal_start_block, layout.journal_blocks);
 
         for plan in plans {
-            for extent in &plan.data_extents {
-                block_extents.push((extent.physical_start, extent.block_count));
+            for extent in plan.data_extents.iter() {
+                push_extent(extent.physical_start, extent.block_count);
             }
             if let Some(block) = plan.extent_tree_block {
-                block_extents.push((block, 1));
+                push_extent(block, 1);
             }
             if let Some(block) = plan.xattr_block {
-                block_extents.push((block, 1));
+                push_extent(block, 1);
             }
         }
 
@@ -607,7 +691,7 @@ impl BitmapPlan {
             .max()
             .unwrap_or(EXT4_JOURNAL_INO)
             .max(EXT4_FIRST_INO - 1);
-        let mut group_used_dirs = vec![0u32; layout.num_groups as usize];
+        let mut group_used_dirs = vec![0u32; num_groups];
         for plan in plans
             .iter()
             .filter(|plan| matches!(plan.kind, NodeKind::Directory { .. }))
@@ -617,7 +701,7 @@ impl BitmapPlan {
         }
 
         Self {
-            block_extents,
+            group_block_extents,
             max_used_inode,
             group_used_dirs,
         }
@@ -723,7 +807,10 @@ fn format_ext4_with_tree_and_reserved_uuid(
     let mut next_inode = EXT4_FIRST_INO;
     let mut plans = Vec::new();
     let root_metadata = planned_metadata(&tree.root.metadata, true, encoding_mode);
-    let mut hardlinks = HashMap::new();
+    let mut hardlinks = FxHashMap::with_capacity_and_hasher(
+        tree.root.entries.len().max(16),
+        BuildHasherDefault::default(),
+    );
     let root_draft = draft_directory(
         "/",
         tree.root,
@@ -790,14 +877,14 @@ fn format_ext4_with_tree_and_reserved_uuid(
     validate_node_extents(&all_plans)?;
 
     let bitmap_plan = BitmapPlan::new(&layout, &all_plans);
-    let stats = compute_fs_stats(&layout, &bitmap_plan);
 
     let raw_file = std::fs::File::create(path)?;
     mark_sparse(&raw_file)?;
     raw_file.set_len(options.size_bytes)?;
-    let mut file = BufWriter::new(raw_file);
+    let mut file = BufWriter::with_capacity(64 * 1024, raw_file);
 
-    write_bitmaps(&mut file, &layout, &bitmap_plan)?;
+    let stats = write_bitmaps_and_compute_stats(&mut file, &layout, &bitmap_plan)?;
+    finalize_dir_checksums(layout.csum_seed, &mut all_plans);
     write_tree_data(&mut file, &layout, &all_plans)?;
     write_inode_table_with_plan(&mut file, &layout, &all_plans)?;
     if let Some(resize_inode_block) = layout.resize_inode_block {
@@ -813,10 +900,10 @@ fn format_ext4_with_tree_and_reserved_uuid(
     write_journal(&mut file, &layout)?;
 
     let sb_bytes = build_superblock_with_stats(&layout, &stats)?;
-    write_primary_superblock_at(&mut file, &sb_bytes)?;
-
     let gdt_bytes = build_gdt_with_stats(&layout, &stats)?;
-    write_gdt_at(&mut file, 0, &gdt_bytes)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&sb_bytes)?;
+    file.write_all(&gdt_bytes)?;
 
     for g in 1..layout.num_groups {
         if sparse_super_group(g) {
@@ -921,7 +1008,7 @@ fn draft_directory(
                         data: child_draft.data,
                     },
                     block_count,
-                    data_extents: Vec::new(),
+                    data_extents: SmallExtents::Empty,
                     extent_tree_block: None,
                     xattrs: child_draft.xattrs,
                     inline_xattrs: None,
@@ -943,7 +1030,7 @@ fn draft_directory(
                     links_count: 1,
                     block_count: blocks_for_len(file.data.len()),
                     kind: NodeKind::RegularFile { data: file.data },
-                    data_extents: Vec::new(),
+                    data_extents: SmallExtents::Empty,
                     extent_tree_block: None,
                     xattrs: file.xattrs,
                     inline_xattrs: None,
@@ -974,7 +1061,7 @@ fn draft_directory(
                         inline,
                     },
                     block_count,
-                    data_extents: Vec::new(),
+                    data_extents: SmallExtents::Empty,
                     extent_tree_block: None,
                     xattrs: Vec::new(),
                     inline_xattrs: None,
@@ -997,7 +1084,7 @@ fn draft_directory(
                         minor: device.minor,
                     },
                     block_count: 0,
-                    data_extents: Vec::new(),
+                    data_extents: SmallExtents::Empty,
                     extent_tree_block: None,
                     xattrs: Vec::new(),
                     inline_xattrs: None,
@@ -1020,7 +1107,7 @@ fn draft_directory(
                         minor: device.minor,
                     },
                     block_count: 0,
-                    data_extents: Vec::new(),
+                    data_extents: SmallExtents::Empty,
                     extent_tree_block: None,
                     xattrs: Vec::new(),
                     inline_xattrs: None,
@@ -1040,7 +1127,7 @@ fn draft_directory(
                     links_count: 1,
                     kind: NodeKind::Fifo,
                     block_count: 0,
-                    data_extents: Vec::new(),
+                    data_extents: SmallExtents::Empty,
                     extent_tree_block: None,
                     xattrs: Vec::new(),
                     inline_xattrs: None,
@@ -1060,7 +1147,7 @@ fn draft_directory(
                     links_count: 1,
                     kind: NodeKind::Socket,
                     block_count: 0,
-                    data_extents: Vec::new(),
+                    data_extents: SmallExtents::Empty,
                     extent_tree_block: None,
                     xattrs: Vec::new(),
                     inline_xattrs: None,
@@ -1200,7 +1287,7 @@ fn validate_node_extents(plans: &[NodePlan]) -> Result<(), Ext4Error> {
                 plan.data_extents.len()
             )));
         }
-        for extent in &plan.data_extents {
+        for extent in plan.data_extents.iter() {
             validate_extent_block_count(extent.block_count, &plan.path)?;
         }
     }
@@ -1218,8 +1305,18 @@ fn validate_extent_block_count(block_count: u32, label: &str) -> Result<(), Ext4
     Ok(())
 }
 
-fn split_physical_range(start: u64, blocks: u32) -> Vec<AllocatedExtent> {
-    let mut extents = Vec::new();
+fn split_physical_range(start: u64, blocks: u32) -> SmallExtents {
+    if blocks == 0 {
+        return SmallExtents::Empty;
+    }
+    if blocks <= MAX_INITIALIZED_EXTENT_BLOCKS {
+        return SmallExtents::One(AllocatedExtent {
+            logical_block: 0,
+            physical_start: start,
+            block_count: blocks,
+        });
+    }
+    let mut extents = Vec::with_capacity(blocks.div_ceil(MAX_INITIALIZED_EXTENT_BLOCKS) as usize);
     let mut remaining = blocks;
     let mut logical_block = 0u32;
     let mut physical_start = start;
@@ -1234,7 +1331,7 @@ fn split_physical_range(start: u64, blocks: u32) -> Vec<AllocatedExtent> {
         physical_start += u64::from(block_count);
         remaining -= block_count;
     }
-    extents
+    SmallExtents::Many(extents)
 }
 
 fn build_directory_data(
@@ -1243,33 +1340,27 @@ fn build_directory_data(
     children: &[DirEntrySpec],
     path: &str,
 ) -> Result<Vec<u8>, Ext4Error> {
-    let mut entries = Vec::with_capacity(children.len() + 2);
-    entries.push(DirEntrySpec {
-        inode: dir_inode,
-        file_type: EXT4_FT_DIR,
-        name: b".".to_vec(),
-    });
-    entries.push(DirEntrySpec {
-        inode: parent_inode,
-        file_type: EXT4_FT_DIR,
-        name: b"..".to_vec(),
-    });
-    entries.extend(children.iter().map(|entry| DirEntrySpec {
-        inode: entry.inode,
-        file_type: entry.file_type,
-        name: entry.name.clone(),
-    }));
+    let total_entries = children.len() + 2;
+    let entry_at = |idx: usize| -> (u32, u8, &[u8]) {
+        match idx {
+            0 => (dir_inode, EXT4_FT_DIR, b"."),
+            1 => (parent_inode, EXT4_FT_DIR, b".."),
+            _ => {
+                let entry = &children[idx - 2];
+                (entry.inode, entry.file_type, entry.name.as_slice())
+            }
+        }
+    };
 
-    let mut blocks = Vec::new();
+    let data_limit = EXT4_BLOCK_SIZE as usize - 12;
+    let mut blocks = Vec::with_capacity((total_entries * 24).max(EXT4_BLOCK_SIZE as usize));
     let mut index = 0usize;
-    while index < entries.len() {
-        let mut block = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    while index < total_entries {
         let mut pos = 0usize;
-        let data_limit = EXT4_BLOCK_SIZE as usize - 12;
         let block_start = index;
 
-        while index < entries.len() {
-            let min_len = dir_entry_len(entries[index].name.len());
+        while index < total_entries {
+            let min_len = dir_entry_len(entry_at(index).2.len());
             let needed = if pos == 0 { min_len } else { pos + min_len };
             if needed > data_limit {
                 if pos == 0 {
@@ -1283,28 +1374,33 @@ fn build_directory_data(
             index += 1;
         }
 
+        let base = blocks.len();
+        blocks.resize(base + EXT4_BLOCK_SIZE as usize, 0);
+        let block = &mut blocks[base..base + EXT4_BLOCK_SIZE as usize];
+
         let mut write_pos = 0usize;
-        for (entry_index, entry) in entries[block_start..index].iter().enumerate() {
-            let is_last = entry_index + 1 == index - block_start;
+        let count_in_block = index - block_start;
+        for (offset_idx, entry_idx) in (block_start..index).enumerate() {
+            let (entry_inode, file_type, name) = entry_at(entry_idx);
+            let is_last = offset_idx + 1 == count_in_block;
             let rec_len = if is_last {
                 (data_limit - write_pos) as u16
             } else {
-                dir_entry_len(entry.name.len()) as u16
+                dir_entry_len(name.len()) as u16
             };
-            put_le32(&mut block, write_pos, entry.inode);
-            put_le16(&mut block, write_pos + 4, rec_len);
-            block[write_pos + 6] = entry.name.len() as u8;
-            block[write_pos + 7] = entry.file_type;
-            block[write_pos + 8..write_pos + 8 + entry.name.len()].copy_from_slice(&entry.name);
+            put_le32(block, write_pos, entry_inode);
+            put_le16(block, write_pos + 4, rec_len);
+            block[write_pos + 6] = name.len() as u8;
+            block[write_pos + 7] = file_type;
+            block[write_pos + 8..write_pos + 8 + name.len()].copy_from_slice(name);
             write_pos += rec_len as usize;
         }
 
         let tail = data_limit;
-        put_le32(&mut block, tail, 0);
-        put_le16(&mut block, tail + 4, 12);
+        put_le32(block, tail, 0);
+        put_le16(block, tail + 4, 12);
         block[tail + 6] = 0;
         block[tail + 7] = 0xDE;
-        blocks.extend_from_slice(&block);
     }
 
     if blocks.is_empty() {
@@ -1353,7 +1449,7 @@ fn allocate_node_data(allocator: &mut DataAllocator, plan: &mut NodePlan) -> Res
 
 impl DataAllocator {
     fn new(layout: &Layout) -> Self {
-        let mut regions = Vec::new();
+        let mut regions = Vec::with_capacity(layout.num_groups as usize);
         for group in 0..layout.num_groups {
             let group_start = layout.group_start_block(group);
             let group_end = group_start + layout.blocks_in_group(group) as u64;
@@ -1362,19 +1458,39 @@ impl DataAllocator {
                 regions.push((start, (group_end - start) as u32));
             }
         }
-        Self { regions }
+        Self {
+            regions,
+            next_region: 0,
+        }
     }
 
-    fn allocate_extents(
-        &mut self,
-        blocks: u32,
-        path: &str,
-    ) -> Result<Vec<AllocatedExtent>, Ext4Error> {
+    fn allocate_extents(&mut self, blocks: u32, path: &str) -> Result<SmallExtents, Ext4Error> {
+        if blocks == 0 {
+            return Ok(SmallExtents::Empty);
+        }
+        if self.next_region < self.regions.len() {
+            let region = &mut self.regions[self.next_region];
+            if region.1 >= blocks && blocks <= MAX_INITIALIZED_EXTENT_BLOCKS {
+                let physical_start = region.0;
+                region.0 += u64::from(blocks);
+                region.1 -= blocks;
+                if region.1 == 0 {
+                    self.next_region += 1;
+                }
+                return Ok(SmallExtents::One(AllocatedExtent {
+                    logical_block: 0,
+                    physical_start,
+                    block_count: blocks,
+                }));
+            }
+        }
+
         let mut extents = Vec::new();
         let mut remaining = blocks;
         let mut logical_block = 0u32;
 
-        for region in &mut self.regions {
+        while self.next_region < self.regions.len() && remaining > 0 {
+            let region = &mut self.regions[self.next_region];
             while remaining > 0 && region.1 > 0 {
                 let block_count = remaining.min(region.1).min(MAX_INITIALIZED_EXTENT_BLOCKS);
                 extents.push(AllocatedExtent {
@@ -1387,71 +1503,129 @@ impl DataAllocator {
                 remaining -= block_count;
                 logical_block += block_count;
             }
-            if remaining == 0 {
-                return Ok(extents);
+            if region.1 == 0 {
+                self.next_region += 1;
             }
+        }
+
+        if remaining == 0 {
+            Ok(SmallExtents::from_vec(extents))
+        } else {
+            Err(Ext4Error::Layout(format!(
+                "not enough space in ext4 image for '{path}'"
+            )))
+        }
+    }
+
+    fn allocate_block(&mut self, path: &str) -> Result<u64, Ext4Error> {
+        while self.next_region < self.regions.len() {
+            let region = &mut self.regions[self.next_region];
+            if region.1 > 0 {
+                let block = region.0;
+                region.0 += 1;
+                region.1 -= 1;
+                if region.1 == 0 {
+                    self.next_region += 1;
+                }
+                return Ok(block);
+            }
+            self.next_region += 1;
         }
 
         Err(Ext4Error::Layout(format!(
             "not enough space in ext4 image for '{path}'"
         )))
     }
+}
 
-    fn allocate_block(&mut self, path: &str) -> Result<u64, Ext4Error> {
-        self.allocate_extents(1, path)?
-            .first()
-            .map(|extent| extent.physical_start)
-            .ok_or_else(|| {
-                Ext4Error::Layout(format!("could not allocate extent tree for '{path}'"))
-            })
+fn fill_block_bitmap_for_plan(
+    geo: &GroupGeometry,
+    plan: &BitmapPlan,
+    group: u32,
+    bitmap: &mut [u8],
+) {
+    fill_block_bitmap_base_into(geo, group, bitmap);
+    let blocks_in_group = geo.blocks_in_group(group);
+    for &(rel_start, len) in &plan.group_block_extents[group as usize] {
+        let end = rel_start.saturating_add(len).min(blocks_in_group);
+        set_bit_range(bitmap, rel_start, end);
     }
 }
 
-fn build_block_bitmap_for_plan(layout: &Layout, plan: &BitmapPlan, group: u32) -> Vec<u8> {
-    let mut bitmap = build_block_bitmap_base(&layout.geometry(), group);
-    let group_start = layout.group_start_block(group);
-    let group_end = group_start + layout.blocks_in_group(group) as u64;
-
-    for (start, len) in &plan.block_extents {
-        let extent_start = *start;
-        let extent_end = extent_start + *len as u64;
-        let overlap_start = extent_start.max(group_start);
-        let overlap_end = extent_end.min(group_end);
-        if overlap_start < overlap_end {
-            for block in overlap_start..overlap_end {
-                let bit = block - group_start;
-                bitmap[(bit / 8) as usize] |= 1 << (bit % 8);
-            }
-        }
+fn used_inodes_in_group(max_used_inode: u32, group: u32) -> u32 {
+    let first_inode = group * EXT4_INODES_PER_GROUP + 1;
+    let last_inode = first_inode + EXT4_INODES_PER_GROUP - 1;
+    if max_used_inode < first_inode {
+        0
+    } else {
+        max_used_inode.min(last_inode) - first_inode + 1
     }
+}
 
+#[cfg(test)]
+fn fill_inode_bitmap_for_plan(plan: &BitmapPlan, group: u32, bitmap: &mut [u8]) {
+    let used_inodes = used_inodes_in_group(plan.max_used_inode, group);
+    fill_inode_bitmap_base_into(used_inodes, bitmap);
+}
+
+#[cfg(test)]
+fn build_inode_bitmap_for_plan(plan: &BitmapPlan, group: u32) -> Vec<u8> {
+    let mut bitmap = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    fill_inode_bitmap_for_plan(plan, group, &mut bitmap);
     bitmap
 }
 
-fn build_inode_bitmap_for_plan(_layout: &Layout, plan: &BitmapPlan, group: u32) -> Vec<u8> {
-    let first_inode = group * EXT4_INODES_PER_GROUP + 1;
-    let last_inode = first_inode + EXT4_INODES_PER_GROUP - 1;
-    let used_inodes = if plan.max_used_inode < first_inode {
-        0
-    } else {
-        plan.max_used_inode.min(last_inode) - first_inode + 1
-    };
-    build_inode_bitmap_base(used_inodes)
+#[inline]
+fn seek_if_needed(
+    file: &mut (impl std::io::Write + std::io::Seek),
+    current_offset: &mut Option<u64>,
+    target_offset: u64,
+) -> io::Result<()> {
+    if *current_offset != Some(target_offset) {
+        file.seek(SeekFrom::Start(target_offset))?;
+    }
+    Ok(())
 }
 
-fn compute_fs_stats(layout: &Layout, plan: &BitmapPlan) -> FsStats {
-    let mut group_free_blocks = Vec::with_capacity(layout.num_groups as usize);
-    let mut block_bitmap_checksums = Vec::with_capacity(layout.num_groups as usize);
-    let mut inode_bitmap_checksums = Vec::with_capacity(layout.num_groups as usize);
+/// Build, checksum, count, and write every block group's block and inode bitmaps
+/// in a single pass using two reusable 4 KiB scratch buffers.
+fn write_bitmaps_and_compute_stats(
+    file: &mut (impl std::io::Write + std::io::Seek),
+    layout: &Layout,
+    plan: &BitmapPlan,
+) -> Result<FsStats, Ext4Error> {
+    let num_groups = layout.num_groups as usize;
+    let mut group_free_blocks = Vec::with_capacity(num_groups);
+    let mut group_free_inodes = Vec::with_capacity(num_groups);
+    let mut block_bitmap_checksums = Vec::with_capacity(num_groups);
+    let mut inode_bitmap_checksums = Vec::with_capacity(num_groups);
 
+    let mut block_bitmap = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    let mut inode_bitmap = vec![0u8; EXT4_BLOCK_SIZE as usize];
     let mut total_free_blocks = 0u64;
+    let mut total_free_inodes = 0u64;
+    let geo = layout.geometry();
+    let mut current_offset = None;
+
     for group in 0..layout.num_groups {
-        let block_bitmap = build_block_bitmap_for_plan(layout, plan, group);
-        let inode_bitmap = build_inode_bitmap_for_plan(layout, plan, group);
+        fill_block_bitmap_for_plan(&geo, plan, group, &mut block_bitmap);
+        let used_inodes = used_inodes_in_group(plan.max_used_inode, group);
+        fill_inode_bitmap_base_into(used_inodes, &mut inode_bitmap);
+
+        let block_offset = layout.group_block_bitmap_block(group) * EXT4_BLOCK_SIZE as u64;
+        seek_if_needed(file, &mut current_offset, block_offset)?;
+        file.write_all(&block_bitmap)?;
+        // Inode bitmap always sits immediately after the block bitmap.
+        file.write_all(&inode_bitmap)?;
+        current_offset = Some(block_offset + u64::from(EXT4_BLOCK_SIZE) * 2);
+
         let blocks_in_group = layout.blocks_in_group(group) as usize;
         let used = count_used_bits(&block_bitmap, blocks_in_group);
-        let free = blocks_in_group.saturating_sub(used) as u32;
-        group_free_blocks.push(free);
+        let free_blocks = blocks_in_group.saturating_sub(used) as u32;
+        let free_inodes = EXT4_INODES_PER_GROUP - used_inodes;
+
+        group_free_blocks.push(free_blocks);
+        group_free_inodes.push(free_inodes);
         block_bitmap_checksums.push(bitmap_checksum(
             layout.csum_seed,
             &block_bitmap,
@@ -1462,34 +1636,27 @@ fn compute_fs_stats(layout: &Layout, plan: &BitmapPlan) -> FsStats {
             &inode_bitmap,
             (EXT4_INODES_PER_GROUP / 8) as usize,
         ));
-        total_free_blocks += free as u64;
+        total_free_blocks += u64::from(free_blocks);
+        total_free_inodes += u64::from(free_inodes);
     }
 
-    let group_free_inodes = (0..layout.num_groups)
-        .map(|group| {
-            let first_inode = group * EXT4_INODES_PER_GROUP + 1;
-            let last_inode = first_inode + EXT4_INODES_PER_GROUP - 1;
-            let used_inodes = if plan.max_used_inode < first_inode {
-                0
-            } else {
-                plan.max_used_inode.min(last_inode) - first_inode + 1
-            };
-            EXT4_INODES_PER_GROUP - used_inodes
-        })
-        .collect::<Vec<_>>();
-    let total_free_inodes = group_free_inodes.iter().map(|count| *count as u64).sum();
-
-    let group_used_dirs = plan.group_used_dirs.clone();
-
-    FsStats {
+    Ok(FsStats {
         group_free_blocks,
         group_free_inodes,
-        group_used_dirs,
+        group_used_dirs: plan.group_used_dirs.clone(),
         block_bitmap_checksums,
         inode_bitmap_checksums,
         total_free_blocks,
         total_free_inodes,
         overhead_blocks: layout.total_overhead_blocks(),
+    })
+}
+
+fn finalize_dir_checksums(csum_seed: u32, plans: &mut [NodePlan]) {
+    for plan in plans {
+        if let NodeKind::Directory { data } = &mut plan.kind {
+            update_dir_block_checksums(csum_seed, plan.inode, data);
+        }
     }
 }
 
@@ -1498,19 +1665,18 @@ fn write_tree_data(
     layout: &Layout,
     plans: &[NodePlan],
 ) -> Result<(), Ext4Error> {
+    let mut current_offset = None;
     for plan in plans {
         match &plan.kind {
-            NodeKind::Directory { data, .. } => {
-                let mut bytes = data.clone();
-                update_dir_block_checksums(layout.csum_seed, plan.inode, &mut bytes);
-                write_bytes_to_extents(file, &plan.data_extents, &bytes)?;
+            NodeKind::Directory { data } => {
+                write_bytes_to_extents(file, &mut current_offset, &plan.data_extents, data)?;
             }
             NodeKind::RegularFile { data } => {
-                write_file_data(file, &plan.data_extents, data)?;
+                write_file_data(file, &mut current_offset, &plan.data_extents, data)?;
             }
             NodeKind::Symlink { target, inline } => {
                 if !inline {
-                    write_bytes_to_extents(file, &plan.data_extents, target)?;
+                    write_bytes_to_extents(file, &mut current_offset, &plan.data_extents, target)?;
                 }
             }
             NodeKind::CharDevice { .. }
@@ -1521,11 +1687,11 @@ fn write_tree_data(
 
         if let Some(block) = plan.extent_tree_block {
             let bytes = build_extent_leaf_block(layout, plan)?;
-            write_extent_bytes(file, block, &bytes)?;
+            write_extent_bytes(file, &mut current_offset, block, &bytes)?;
         }
         if let Some(block) = plan.xattr_block {
             let bytes = build_xattr_block(layout, block, &plan.xattrs, &plan.path)?;
-            write_extent_bytes(file, block, &bytes)?;
+            write_extent_bytes(file, &mut current_offset, block, &bytes)?;
         }
     }
 
@@ -1534,6 +1700,7 @@ fn write_tree_data(
 
 fn write_file_data(
     file: &mut (impl std::io::Write + std::io::Seek),
+    current_offset: &mut Option<u64>,
     extents: &[AllocatedExtent],
     data: &FileData,
 ) -> Result<(), Ext4Error> {
@@ -1542,11 +1709,11 @@ fn write_file_data(
         let remaining = data.len().saturating_sub(data_offset);
         let extent_bytes = extent.block_count as usize * EXT4_BLOCK_SIZE as usize;
         let write_len = remaining.min(extent_bytes);
-        file.seek(SeekFrom::Start(
-            extent.physical_start * EXT4_BLOCK_SIZE as u64,
-        ))?;
+        let target_offset = extent.physical_start * EXT4_BLOCK_SIZE as u64;
+        seek_if_needed(file, current_offset, target_offset)?;
         data.write_range(data_offset, write_len, file)?;
         write_zero_padding(file, extent_bytes - write_len)?;
+        *current_offset = Some(target_offset + extent_bytes as u64);
         data_offset += write_len;
     }
 
@@ -1557,6 +1724,7 @@ fn write_file_data(
 
 fn write_bytes_to_extents(
     file: &mut (impl std::io::Write + std::io::Seek),
+    current_offset: &mut Option<u64>,
     extents: &[AllocatedExtent],
     data: &[u8],
 ) -> Result<(), Ext4Error> {
@@ -1565,11 +1733,11 @@ fn write_bytes_to_extents(
         let remaining = data.len().saturating_sub(data_offset);
         let extent_bytes = extent.block_count as usize * EXT4_BLOCK_SIZE as usize;
         let write_len = remaining.min(extent_bytes);
-        file.seek(SeekFrom::Start(
-            extent.physical_start * EXT4_BLOCK_SIZE as u64,
-        ))?;
+        let target_offset = extent.physical_start * EXT4_BLOCK_SIZE as u64;
+        seek_if_needed(file, current_offset, target_offset)?;
         file.write_all(&data[data_offset..data_offset + write_len])?;
         write_zero_padding(file, extent_bytes - write_len)?;
+        *current_offset = Some(target_offset + extent_bytes as u64);
         data_offset += write_len;
     }
 
@@ -1589,11 +1757,12 @@ fn write_zero_padding(file: &mut impl std::io::Write, mut len: usize) -> Result<
 
 fn write_extent_bytes(
     file: &mut (impl std::io::Write + std::io::Seek),
+    current_offset: &mut Option<u64>,
     start_block: u64,
     data: &[u8],
 ) -> Result<(), Ext4Error> {
     let offset = start_block * EXT4_BLOCK_SIZE as u64;
-    file.seek(SeekFrom::Start(offset))?;
+    seek_if_needed(file, current_offset, offset)?;
     file.write_all(data)?;
 
     let pad = (EXT4_BLOCK_SIZE as usize - (data.len() % EXT4_BLOCK_SIZE as usize))
@@ -1602,6 +1771,7 @@ fn write_extent_bytes(
         static ZEROS: [u8; 4096] = [0u8; 4096];
         file.write_all(&ZEROS[..pad])?;
     }
+    *current_offset = Some(offset + (data.len() + pad) as u64);
 
     Ok(())
 }
@@ -1619,20 +1789,29 @@ fn write_inode_table_with_plan(
     layout: &Layout,
     plans: &[NodePlan],
 ) -> Result<(), Ext4Error> {
-    let root_inode = build_inode_from_plan(layout, &plans[0])?;
+    let mut inode_buf = [0u8; EXT4_INODE_SIZE as usize];
+    let mut current_offset = None;
+
+    fill_inode_from_plan(layout, &plans[0], &mut inode_buf)?;
     let root_offset = inode_offset(layout, EXT4_ROOT_INO);
-    file.seek(SeekFrom::Start(root_offset))?;
-    file.write_all(&root_inode)?;
+    seek_if_needed(file, &mut current_offset, root_offset)?;
+    file.write_all(&inode_buf)?;
+    current_offset = Some(root_offset + EXT4_INODE_SIZE as u64);
 
     let journal_inode = build_journal_inode(layout)?;
     let journal_offset = inode_offset(layout, EXT4_JOURNAL_INO);
-    file.seek(SeekFrom::Start(journal_offset))?;
+    seek_if_needed(file, &mut current_offset, journal_offset)?;
     file.write_all(&journal_inode)?;
+    current_offset = Some(journal_offset + EXT4_INODE_SIZE as u64);
 
+    // `plans` is sorted by inode, so consecutive inodes within each block group
+    // stream into `BufWriter` without redundant `lseek` flushes or per-inode heap allocs.
     for plan in plans.iter().filter(|plan| plan.inode >= EXT4_FIRST_INO) {
-        let inode_bytes = build_inode_from_plan(layout, plan)?;
-        file.seek(SeekFrom::Start(inode_offset(layout, plan.inode)))?;
-        file.write_all(&inode_bytes)?;
+        fill_inode_from_plan(layout, plan, &mut inode_buf)?;
+        let offset = inode_offset(layout, plan.inode);
+        seek_if_needed(file, &mut current_offset, offset)?;
+        file.write_all(&inode_buf)?;
+        current_offset = Some(offset + EXT4_INODE_SIZE as u64);
     }
 
     Ok(())
@@ -1646,8 +1825,12 @@ fn inode_offset(layout: &Layout, inode: u32) -> u64 {
         + u64::from(index) * EXT4_INODE_SIZE as u64
 }
 
-fn build_inode_from_plan(layout: &Layout, plan: &NodePlan) -> Result<Vec<u8>, Ext4Error> {
-    let mut inode = vec![0u8; EXT4_INODE_SIZE as usize];
+fn fill_inode_from_plan(
+    layout: &Layout,
+    plan: &NodePlan,
+    inode: &mut [u8; EXT4_INODE_SIZE as usize],
+) -> Result<(), Ext4Error> {
+    inode.fill(0);
     let (mode, size, links_count, extents) = match &plan.kind {
         NodeKind::Directory { data, .. } => (
             S_IFDIR | plan.metadata.mode,
@@ -1673,15 +1856,15 @@ fn build_inode_from_plan(layout: &Layout, plan: &NodePlan) -> Result<Vec<u8>, Ex
         NodeKind::Socket => (S_IFSOCK | plan.metadata.mode, 0, plan.links_count, false),
     };
 
-    put_le16(&mut inode, 0x00, mode);
-    put_le16(&mut inode, 0x02, plan.metadata.uid as u16);
-    put_le32(&mut inode, 0x04, size as u32);
-    write_inode_time(&mut inode, 0x08, 0x8c, &plan.metadata)?;
-    write_inode_time(&mut inode, 0x0c, 0x84, &plan.metadata)?;
-    write_inode_time(&mut inode, 0x10, 0x88, &plan.metadata)?;
-    put_le16(&mut inode, 0x18, plan.metadata.gid as u16);
+    put_le16(inode, 0x00, mode);
+    put_le16(inode, 0x02, plan.metadata.uid as u16);
+    put_le32(inode, 0x04, size as u32);
+    write_inode_time(inode, 0x08, 0x8c, &plan.metadata)?;
+    write_inode_time(inode, 0x0c, 0x84, &plan.metadata)?;
+    write_inode_time(inode, 0x10, 0x88, &plan.metadata)?;
+    put_le16(inode, 0x18, plan.metadata.gid as u16);
     put_le16(
-        &mut inode,
+        inode,
         0x1A,
         u16::try_from(links_count).map_err(|_| {
             Ext4Error::Layout(format!(
@@ -1693,47 +1876,47 @@ fn build_inode_from_plan(layout: &Layout, plan: &NodePlan) -> Result<Vec<u8>, Ex
     let allocated_blocks = plan.block_count
         + u32::from(plan.extent_tree_block.is_some())
         + u32::from(plan.xattr_block.is_some());
-    put_le32(&mut inode, 0x1C, allocated_blocks * (EXT4_BLOCK_SIZE / 512));
+    put_le32(inode, 0x1C, allocated_blocks * (EXT4_BLOCK_SIZE / 512));
     if extents {
-        put_le32(&mut inode, 0x20, EXT4_EXTENTS_FL);
+        put_le32(inode, 0x20, EXT4_EXTENTS_FL);
     }
 
     match &plan.kind {
         NodeKind::Directory { .. } | NodeKind::RegularFile { .. } => {
-            write_extent_plan(&mut inode, 0x28, plan)?;
+            write_extent_plan(inode, 0x28, plan)?;
         }
         NodeKind::Symlink { target, inline } => {
             if *inline {
                 inode[0x28..0x28 + target.len()].copy_from_slice(target);
             } else {
-                write_extent_plan(&mut inode, 0x28, plan)?;
+                write_extent_plan(inode, 0x28, plan)?;
             }
         }
         NodeKind::CharDevice { major, minor } | NodeKind::BlockDevice { major, minor } => {
-            write_device_number(&mut inode, *major, *minor, &plan.path)?;
+            write_device_number(inode, *major, *minor, &plan.path)?;
         }
         NodeKind::Fifo | NodeKind::Socket => {}
     }
 
-    put_le32(&mut inode, 0x64, 0);
+    put_le32(inode, 0x64, 0);
     if let Some(block) = plan.xattr_block {
-        put_le32(&mut inode, 0x68, block as u32);
-        put_le16(&mut inode, 0x76, (block >> 32) as u16);
+        put_le32(inode, 0x68, block as u32);
+        put_le16(inode, 0x76, (block >> 32) as u16);
     }
-    put_le32(&mut inode, 0x6C, (size >> 32) as u32);
-    put_le16(&mut inode, 0x78, (plan.metadata.uid >> 16) as u16);
-    put_le16(&mut inode, 0x7A, (plan.metadata.gid >> 16) as u16);
-    put_le16(&mut inode, 0x80, EXT4_MIN_EXTRA_ISIZE);
-    write_inode_time(&mut inode, 0x90, 0x94, &plan.metadata)?;
+    put_le32(inode, 0x6C, (size >> 32) as u32);
+    put_le16(inode, 0x78, (plan.metadata.uid >> 16) as u16);
+    put_le16(inode, 0x7A, (plan.metadata.gid >> 16) as u16);
+    put_le16(inode, 0x80, EXT4_MIN_EXTRA_ISIZE);
+    write_inode_time(inode, 0x90, 0x94, &plan.metadata)?;
     if let Some(xattrs) = &plan.inline_xattrs {
         inode[0xA0..0xA0 + xattrs.len()].copy_from_slice(xattrs);
     }
 
-    let csum = inode_checksum(layout.csum_seed, plan.inode, 0, &inode);
-    put_le16(&mut inode, 0x7C, csum as u16);
-    put_le16(&mut inode, 0x82, (csum >> 16) as u16);
+    let csum = inode_checksum(layout.csum_seed, plan.inode, 0, inode);
+    put_le16(inode, 0x7C, csum as u16);
+    put_le16(inode, 0x82, (csum >> 16) as u16);
 
-    Ok(inode)
+    Ok(())
 }
 
 fn write_inode_time(
@@ -1884,42 +2067,8 @@ fn build_block_bitmap(layout: &Layout, group: u32) -> Vec<u8> {
 
 #[cfg(test)]
 fn build_inode_bitmap(_layout: &Layout, group: u32) -> Vec<u8> {
-    let mut bitmap = vec![0u8; EXT4_BLOCK_SIZE as usize];
-
-    if group == 0 {
-        // Inode numbering is 1-based; bit 0 corresponds to inode 1.
-        for bit in 0..(EXT4_FIRST_INO - 1) {
-            bitmap[(bit / 8) as usize] |= 1 << (bit % 8);
-        }
-    }
-
-    // The inode bitmap consumes only the first inodes-per-group bits; the
-    // remaining padding bits in the block must stay permanently set.
-    for bit in EXT4_INODES_PER_GROUP..(EXT4_BLOCK_SIZE * 8) {
-        bitmap[(bit / 8) as usize] |= 1 << (bit % 8);
-    }
-
-    bitmap
-}
-
-fn write_bitmaps(
-    file: &mut (impl std::io::Write + std::io::Seek),
-    layout: &Layout,
-    plan: &BitmapPlan,
-) -> Result<(), Ext4Error> {
-    for group in 0..layout.num_groups {
-        let block_bitmap = build_block_bitmap_for_plan(layout, plan, group);
-        let inode_bitmap = build_inode_bitmap_for_plan(layout, plan, group);
-        let block_offset = layout.group_block_bitmap_block(group) * EXT4_BLOCK_SIZE as u64;
-        file.seek(SeekFrom::Start(block_offset))?;
-        file.write_all(&block_bitmap)?;
-
-        let inode_offset = layout.group_inode_bitmap_block(group) * EXT4_BLOCK_SIZE as u64;
-        file.seek(SeekFrom::Start(inode_offset))?;
-        file.write_all(&inode_bitmap)?;
-    }
-
-    Ok(())
+    let used_inodes = if group == 0 { EXT4_FIRST_INO - 1 } else { 0 };
+    super::layout::build_inode_bitmap_base(used_inodes)
 }
 
 /// Build the 256-byte journal inode (inode 8).
@@ -2583,16 +2732,6 @@ fn build_gdt(
     Ok(gdt)
 }
 
-/// Write the primary superblock block at the start of the image.
-fn write_primary_superblock_at(
-    file: &mut (impl std::io::Write + std::io::Seek),
-    sb_block: &[u8],
-) -> Result<(), Ext4Error> {
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(sb_block)?;
-    Ok(())
-}
-
 //--------------------------------------------------------------------------------------------------
 // Re-Exports
 //--------------------------------------------------------------------------------------------------
@@ -2716,13 +2855,13 @@ mod tests {
         };
         let layout = Layout::compute(&opts).unwrap();
         let plan = BitmapPlan {
-            block_extents: Vec::new(),
+            group_block_extents: vec![Vec::new(); layout.num_groups as usize],
             max_used_inode: EXT4_INODES_PER_GROUP + 1,
             group_used_dirs: vec![1, 0],
         };
 
-        let first_bitmap = build_inode_bitmap_for_plan(&layout, &plan, 0);
-        let second_bitmap = build_inode_bitmap_for_plan(&layout, &plan, 1);
+        let first_bitmap = build_inode_bitmap_for_plan(&plan, 0);
+        let second_bitmap = build_inode_bitmap_for_plan(&plan, 1);
         assert!(
             first_bitmap[..(EXT4_INODES_PER_GROUP / 8) as usize]
                 .iter()
@@ -3149,5 +3288,32 @@ mod tests {
         );
 
         assert_eq!(stored, expected);
+    }
+
+    #[test]
+    fn test_set_bit_range_and_count_used_bits_edge_cases() {
+        for start in [
+            0u32, 1, 7, 8, 9, 15, 16, 63, 64, 65, 4095, 4096, 8192, 32767,
+        ] {
+            for len in [0u32, 1, 7, 8, 9, 15, 16, 31, 32, 33, 100, 4096, 8192, 24576] {
+                let end = (start + len).min(EXT4_BLOCK_SIZE * 8);
+                if start > end {
+                    continue;
+                }
+                let mut actual = vec![0u8; EXT4_BLOCK_SIZE as usize];
+                set_bit_range(&mut actual, start, end);
+
+                let mut expected = vec![0u8; EXT4_BLOCK_SIZE as usize];
+                for bit in start..end {
+                    expected[(bit / 8) as usize] |= 1 << (bit % 8);
+                }
+                assert_eq!(actual, expected, "set_bit_range mismatch [{start}..{end})");
+                assert_eq!(
+                    count_used_bits(&actual, end as usize),
+                    (end - start) as usize,
+                    "count_used_bits mismatch [{start}..{end})"
+                );
+            }
+        }
     }
 }

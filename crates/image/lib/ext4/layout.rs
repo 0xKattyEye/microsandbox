@@ -100,40 +100,79 @@ impl GroupGeometry {
 // Functions: Bitmaps
 //--------------------------------------------------------------------------------------------------
 
+/// Set every bit in the half-open range `[start, end)` in `bitmap`.
+///
+/// Uses byte-aligned bulk `0xFF` fills for interior bytes so marking large
+/// metadata or padding ranges runs at `memset` speed instead of bit-by-bit.
+#[inline]
+pub(super) fn set_bit_range(bitmap: &mut [u8], start: u32, end: u32) {
+    if start >= end {
+        return;
+    }
+    let start_byte = (start / 8) as usize;
+    let end_byte = (end / 8) as usize;
+    let start_bit = start % 8;
+    let end_bit = end % 8;
+
+    if start_byte == end_byte {
+        let mask = ((1u16 << (end_bit - start_bit)) - 1) as u8;
+        bitmap[start_byte] |= mask << start_bit;
+        return;
+    }
+
+    if start_bit != 0 {
+        bitmap[start_byte] |= !((1u8 << start_bit) - 1);
+        bitmap[start_byte + 1..end_byte].fill(0xFF);
+    } else {
+        bitmap[start_byte..end_byte].fill(0xFF);
+    }
+
+    if end_bit != 0 {
+        bitmap[end_byte] |= (1u8 << end_bit) - 1;
+    }
+}
+
 /// Block bitmap for a group with no data allocations: per-group metadata is marked used and the padding bits past the end of a partial final group are permanently set.
 pub(super) fn build_block_bitmap_base(geo: &GroupGeometry, group: u32) -> Vec<u8> {
     let mut bitmap = vec![0u8; EXT4_BLOCK_SIZE as usize];
-
-    for bit in 0..geo.group_metadata_blocks(group) {
-        bitmap[(bit / 8) as usize] |= 1 << (bit % 8);
-    }
-
-    let blocks_in_group = geo.blocks_in_group(group);
-    for bit in blocks_in_group..EXT4_BLOCKS_PER_GROUP {
-        bitmap[(bit / 8) as usize] |= 1 << (bit % 8);
-    }
-
+    fill_block_bitmap_base_into(geo, group, &mut bitmap);
     bitmap
+}
+
+/// Populate a reusable block bitmap buffer with per-group metadata and partial-group padding bits.
+#[inline]
+pub(super) fn fill_block_bitmap_base_into(geo: &GroupGeometry, group: u32, bitmap: &mut [u8]) {
+    bitmap[..EXT4_BLOCK_SIZE as usize].fill(0);
+    set_bit_range(bitmap, 0, geo.group_metadata_blocks(group));
+    set_bit_range(bitmap, geo.blocks_in_group(group), EXT4_BLOCKS_PER_GROUP);
 }
 
 /// Inode bitmap with the first `used_inodes` bits set. The bitmap consumes only the first inodes-per-group bits; the remaining padding bits in the block stay permanently set.
 pub(super) fn build_inode_bitmap_base(used_inodes: u32) -> Vec<u8> {
     let mut bitmap = vec![0u8; EXT4_BLOCK_SIZE as usize];
-    for bit in 0..used_inodes {
-        bitmap[(bit / 8) as usize] |= 1 << (bit % 8);
-    }
-    for bit in EXT4_INODES_PER_GROUP..(EXT4_BLOCK_SIZE * 8) {
-        bitmap[(bit / 8) as usize] |= 1 << (bit % 8);
-    }
+    fill_inode_bitmap_base_into(used_inodes, &mut bitmap);
     bitmap
+}
+
+/// Populate a reusable inode bitmap buffer with the first `used_inodes` bits and padding bits set.
+#[inline]
+pub(super) fn fill_inode_bitmap_base_into(used_inodes: u32, bitmap: &mut [u8]) {
+    bitmap[..EXT4_BLOCK_SIZE as usize].fill(0);
+    set_bit_range(bitmap, 0, used_inodes);
+    set_bit_range(bitmap, EXT4_INODES_PER_GROUP, EXT4_BLOCK_SIZE * 8);
 }
 
 pub(super) fn count_used_bits(bitmap: &[u8], bits: usize) -> usize {
     let full_bytes = bits / 8;
-    let mut used: usize = bitmap[..full_bytes]
-        .iter()
-        .map(|b| b.count_ones() as usize)
-        .sum();
+    let prefix = &bitmap[..full_bytes];
+    let (words, rem_bytes) = prefix.as_chunks::<8>();
+    let mut used: usize = 0;
+    for word in words {
+        used += u64::from_le_bytes(*word).count_ones() as usize;
+    }
+    for &byte in rem_bytes {
+        used += byte.count_ones() as usize;
+    }
 
     // Count remaining bits in the partial last byte.
     let remaining = bits % 8;

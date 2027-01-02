@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -499,13 +500,14 @@ impl FileTree {
     }
 
     pub(crate) fn regular_file_link_counts(&self) -> HashMap<RegularFileId, u32> {
-        let mut counts = HashMap::new();
+        let mut counts = FxHashMap::default();
         count_regular_links_in_dir(&self.root, &mut counts);
-        counts
+        counts.into_iter().collect()
     }
 
     pub(crate) fn refresh_regular_nlinks(&mut self) {
-        let counts = self.regular_file_link_counts();
+        let mut counts = FxHashMap::default();
+        count_regular_links_in_dir(&self.root, &mut counts);
         refresh_regular_nlinks_in_dir(&mut self.root, &counts);
     }
 
@@ -636,7 +638,57 @@ fn data_size_in_dir_once(dir: &DirectoryNode, seen: &mut HashSet<RegularFileId>)
     size
 }
 
-fn count_regular_links_in_dir(dir: &DirectoryNode, counts: &mut HashMap<RegularFileId, u32>) {
+/// Fast non-cryptographic hasher for internal directory and inode-id maps.
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FxHasher {
+    #[inline]
+    fn add_to_hash(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.add_to_hash(u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.add_to_hash(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            self.add_to_hash(u16::from_ne_bytes([bytes[0], bytes[1]]) as u64);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_to_hash(b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_to_hash(i);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+fn count_regular_links_in_dir(dir: &DirectoryNode, counts: &mut FxHashMap<RegularFileId, u32>) {
     for node in dir.entries.values() {
         match node {
             TreeNode::RegularFile(file) => {
@@ -650,7 +702,7 @@ fn count_regular_links_in_dir(dir: &DirectoryNode, counts: &mut HashMap<RegularF
     }
 }
 
-fn refresh_regular_nlinks_in_dir(dir: &mut DirectoryNode, counts: &HashMap<RegularFileId, u32>) {
+fn refresh_regular_nlinks_in_dir(dir: &mut DirectoryNode, counts: &FxHashMap<RegularFileId, u32>) {
     for node in dir.entries.values_mut() {
         match node {
             TreeNode::RegularFile(file) => {
@@ -678,6 +730,22 @@ fn strip_data_in_dir(dir: &mut DirectoryNode) {
     }
 }
 
+/// Directory trie mirroring the merged tree's provenance layer indices.
+///
+/// Storing provenance in a tree instead of a flat `HashMap<PathBuf, usize>`
+/// turns whiteout, opaque-directory, and replacement pruning from `O(N)` full-map
+/// scans into `O(1)` subtree removals and avoids allocating `PathBuf` keys for
+/// entries that upper layers delete or overwrite.
+enum ProvEntry {
+    Leaf(usize),
+    Dir(ProvDir),
+}
+
+#[derive(Default)]
+struct ProvDir {
+    entries: FxHashMap<OsString, ProvEntry>,
+}
+
 /// Merge multiple layer trees into a single tree with provenance tracking.
 ///
 /// Applies layers bottom-to-top, handling whiteouts and opaque directories.
@@ -687,59 +755,141 @@ fn strip_data_in_dir(dir: &mut DirectoryNode) {
 /// Returns the merged tree and a map from file path to source layer index
 /// (0-based, bottom-to-top).
 pub fn merge_layers_with_provenance(layers: Vec<FileTree>) -> (FileTree, HashMap<PathBuf, usize>) {
+    if layers.is_empty() {
+        return (FileTree::new(), HashMap::new());
+    }
+
     let mut merged = FileTree::new();
-    let mut provenance: HashMap<PathBuf, usize> = HashMap::new();
+    let mut prov_root = ProvDir::default();
+    let mut any_opaque = false;
 
     for (layer_idx, layer) in layers.into_iter().enumerate() {
-        let path = PathBuf::new();
         merge_directory_with_provenance(
             &mut merged.root,
             layer.root,
             layer_idx,
-            &path,
-            &mut provenance,
+            &mut prov_root,
+            &mut any_opaque,
         );
     }
 
-    // Strip opaque xattrs from the final merged tree — they are overlayfs
-    // directives consumed by the merge, not meaningful in fsmeta.
-    strip_opaque_xattrs(&mut merged.root);
-    merged.refresh_regular_nlinks();
+    // Single fused pass: strip any opaque overlay xattrs, collect final surviving
+    // file provenance paths, and count regular-file hardlinks.
+    let est_leaves = count_prov_leaves(&prov_root);
+    let mut state = MergeFinalizeState {
+        link_counts: FxHashMap::with_capacity_and_hasher(est_leaves, BuildHasherDefault::default()),
+        any_multi_link: false,
+        any_non_unit_nlink: false,
+        any_opaque,
+        path_buf: PathBuf::new(),
+        provenance: HashMap::with_capacity(est_leaves),
+    };
+    finalize_merged_dir(&mut merged.root, &prov_root, &mut state);
 
-    (merged, provenance)
+    // Only run a second pass to write `nlink` when hardlinks exist or an earlier
+    // hardlink was removed by an upper layer.
+    if state.any_multi_link || state.any_non_unit_nlink {
+        refresh_regular_nlinks_in_dir(&mut merged.root, &state.link_counts);
+    }
+
+    (merged, state.provenance)
+}
+
+struct MergeFinalizeState {
+    link_counts: FxHashMap<RegularFileId, u32>,
+    any_multi_link: bool,
+    any_non_unit_nlink: bool,
+    any_opaque: bool,
+    path_buf: PathBuf,
+    provenance: HashMap<PathBuf, usize>,
+}
+
+fn finalize_merged_dir(dir: &mut DirectoryNode, prov: &ProvDir, state: &mut MergeFinalizeState) {
+    if state.any_opaque {
+        dir.xattrs
+            .retain(|x| !(x.name == OPAQUE_XATTR_NAME && x.value == OPAQUE_XATTR_VALUE));
+    }
+
+    for (name, node) in &mut dir.entries {
+        let Some(entry) = prov.entries.get(name) else {
+            continue;
+        };
+        match (node, entry) {
+            (TreeNode::Directory(child_dir), ProvEntry::Dir(child_prov)) => {
+                state.path_buf.push(name);
+                finalize_merged_dir(child_dir, child_prov, state);
+                state.path_buf.pop();
+            }
+            (TreeNode::RegularFile(file), ProvEntry::Leaf(layer_idx)) => {
+                let count = state.link_counts.entry(file.id).or_insert(0);
+                *count += 1;
+                if *count > 1 {
+                    state.any_multi_link = true;
+                }
+                if file.nlink != 1 {
+                    state.any_non_unit_nlink = true;
+                }
+                state.path_buf.push(name);
+                state.provenance.insert(state.path_buf.clone(), *layer_idx);
+                state.path_buf.pop();
+            }
+            (TreeNode::Directory(_), _) | (_, ProvEntry::Dir(_)) => {}
+            (_, ProvEntry::Leaf(layer_idx)) => {
+                state.path_buf.push(name);
+                state.provenance.insert(state.path_buf.clone(), *layer_idx);
+                state.path_buf.pop();
+            }
+        }
+    }
 }
 
 fn merge_directory_with_provenance(
     base: &mut DirectoryNode,
     layer: DirectoryNode,
     layer_idx: usize,
-    current_path: &Path,
-    provenance: &mut HashMap<PathBuf, usize>,
+    prov: &mut ProvDir,
+    any_opaque: &mut bool,
 ) {
     for (name, layer_node) in layer.entries {
-        let child_path = current_path.join(&name);
-
-        // Whiteout: remove target from merged tree and its provenance.
+        // Whiteout: remove target from merged tree and its provenance subtree in O(1).
         if is_whiteout_device(&layer_node) {
-            // Remove provenance entries for the deleted item and all its descendants.
             base.entries.remove(&name);
-            provenance.retain(|k, _| !k.starts_with(&child_path));
+            prov.entries.remove(&name);
             continue;
         }
 
         match layer_node {
             TreeNode::Directory(layer_dir) => {
                 let opaque = has_opaque_xattr(&layer_dir);
+                if opaque {
+                    *any_opaque = true;
+                }
 
                 match base.entries.get_mut(&name) {
                     Some(TreeNode::Directory(base_dir)) => {
                         if opaque {
-                            // Remove all provenance for entries under this directory.
-                            provenance.retain(|k, _| !k.starts_with(&child_path));
                             base_dir.entries.clear();
+                            prov.entries.remove(&name);
                         }
                         base_dir.metadata = layer_dir.metadata;
                         base_dir.xattrs = layer_dir.xattrs;
+                        let child_prov = match prov.entries.entry(name) {
+                            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                                if !matches!(slot.get(), ProvEntry::Dir(_)) {
+                                    *slot.get_mut() = ProvEntry::Dir(ProvDir::default());
+                                }
+                                match slot.into_mut() {
+                                    ProvEntry::Dir(d) => d,
+                                    _ => unreachable!(),
+                                }
+                            }
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                match slot.insert(ProvEntry::Dir(ProvDir::default())) {
+                                    ProvEntry::Dir(d) => d,
+                                    _ => unreachable!(),
+                                }
+                            }
+                        };
                         merge_directory_with_provenance(
                             base_dir,
                             DirectoryNode {
@@ -748,55 +898,64 @@ fn merge_directory_with_provenance(
                                 entries: layer_dir.entries,
                             },
                             layer_idx,
-                            &child_path,
-                            provenance,
+                            child_prov,
+                            any_opaque,
                         );
                     }
                     _ => {
-                        // New directory replaces whatever was there.
-                        provenance.retain(|k, _| !k.starts_with(&child_path));
-                        // Record provenance for all entries in the new directory.
-                        record_provenance_recursive(&layer_dir, layer_idx, &child_path, provenance);
+                        // New directory replaces whatever was there (file, symlink, or absent).
+                        let sub_prov = build_provenance_dir(&layer_dir, layer_idx);
+                        if let Some(slot) = prov.entries.get_mut(&name) {
+                            *slot = ProvEntry::Dir(sub_prov);
+                        } else {
+                            prov.entries.insert(name.clone(), ProvEntry::Dir(sub_prov));
+                        }
                         base.entries.insert(name, TreeNode::Directory(layer_dir));
                     }
                 }
             }
             other => {
-                // Non-directory entry: record provenance.
-                provenance.insert(child_path, layer_idx);
+                // Non-directory entry replaces any prior entry or subtree at `name`.
+                if let Some(slot) = prov.entries.get_mut(&name) {
+                    *slot = ProvEntry::Leaf(layer_idx);
+                } else {
+                    prov.entries
+                        .insert(name.clone(), ProvEntry::Leaf(layer_idx));
+                }
                 base.entries.insert(name, other);
             }
         }
     }
 }
 
-fn record_provenance_recursive(
-    dir: &DirectoryNode,
-    layer_idx: usize,
-    current_path: &Path,
-    provenance: &mut HashMap<PathBuf, usize>,
-) {
+fn build_provenance_dir(dir: &DirectoryNode, layer_idx: usize) -> ProvDir {
+    let mut entries =
+        FxHashMap::with_capacity_and_hasher(dir.entries.len(), BuildHasherDefault::default());
     for (name, child) in &dir.entries {
-        let child_path = current_path.join(name);
         match child {
             TreeNode::Directory(child_dir) => {
-                record_provenance_recursive(child_dir, layer_idx, &child_path, provenance);
+                entries.insert(
+                    name.clone(),
+                    ProvEntry::Dir(build_provenance_dir(child_dir, layer_idx)),
+                );
             }
             _ => {
-                provenance.insert(child_path, layer_idx);
+                entries.insert(name.clone(), ProvEntry::Leaf(layer_idx));
             }
         }
     }
+    ProvDir { entries }
 }
 
-fn strip_opaque_xattrs(dir: &mut DirectoryNode) {
-    dir.xattrs
-        .retain(|x| !(x.name == OPAQUE_XATTR_NAME && x.value == OPAQUE_XATTR_VALUE));
-    for node in dir.entries.values_mut() {
-        if let TreeNode::Directory(child_dir) = node {
-            strip_opaque_xattrs(child_dir);
+fn count_prov_leaves(dir: &ProvDir) -> usize {
+    let mut count = 0usize;
+    for entry in dir.entries.values() {
+        match entry {
+            ProvEntry::Leaf(_) => count += 1,
+            ProvEntry::Dir(sub) => count += count_prov_leaves(sub),
         }
     }
+    count
 }
 
 fn is_whiteout_device(node: &TreeNode) -> bool {
@@ -854,6 +1013,8 @@ fn merge_directory(base: &mut DirectoryNode, layer: DirectoryNode) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn make_regular_file(data: &[u8]) -> TreeNode {
@@ -1072,5 +1233,74 @@ mod tests {
         assert_eq!(limits.max_path_length, 4096);
         assert_eq!(limits.max_path_depth, 128);
         assert_eq!(limits.max_symlink_target, 4096);
+    }
+
+    #[test]
+    fn merge_layers_with_provenance_whiteouts_opaque_and_type_replacements() {
+        // Layer 0: base tree with nested dirs and root files.
+        let mut l0 = FileTree::new();
+        l0.insert(b"keep.txt", make_regular_file(b"v0")).unwrap();
+        l0.insert(b"overwrite.txt", make_regular_file(b"v0"))
+            .unwrap();
+        l0.insert(b"del_dir/a.txt", make_regular_file(b"a"))
+            .unwrap();
+        l0.insert(b"del_dir/sub/b.txt", make_regular_file(b"b"))
+            .unwrap();
+        l0.insert(b"opaque_dir/old1.txt", make_regular_file(b"1"))
+            .unwrap();
+        l0.insert(b"opaque_dir/nested/old2.txt", make_regular_file(b"2"))
+            .unwrap();
+        l0.insert(b"replaced_with_dir", make_regular_file(b"file"))
+            .unwrap();
+        l0.insert(b"dir_to_file/child.txt", make_regular_file(b"child"))
+            .unwrap();
+
+        // Layer 1: overwrite root file, whiteout non-empty dir, replace opaque dir,
+        // replace file with dir, replace dir with file.
+        let mut l1 = FileTree::new();
+        l1.insert(b"overwrite.txt", make_regular_file(b"v1"))
+            .unwrap();
+        l1.insert(b"del_dir", make_whiteout()).unwrap();
+        l1.insert(b"added.txt", make_regular_file(b"new")).unwrap();
+        let mut opaque = make_opaque_directory();
+        opaque
+            .entries
+            .insert(OsString::from("fresh.txt"), make_regular_file(b"fresh"));
+        l1.root
+            .entries
+            .insert(OsString::from("opaque_dir"), TreeNode::Directory(opaque));
+        l1.insert(b"replaced_with_dir/inside.txt", make_regular_file(b"in"))
+            .unwrap();
+        l1.insert(b"dir_to_file", make_regular_file(b"now-file"))
+            .unwrap();
+
+        // Layer 2: whiteout a single nested file inside replaced_with_dir and add another.
+        let mut l2 = FileTree::new();
+        l2.insert(b"replaced_with_dir/inside.txt", make_whiteout())
+            .unwrap();
+        l2.insert(b"replaced_with_dir/final.txt", make_regular_file(b"fin"))
+            .unwrap();
+
+        let (merged, prov) = merge_layers_with_provenance(vec![l0, l1, l2]);
+
+        assert!(merged.get(b"del_dir").is_none());
+        assert!(merged.get(b"opaque_dir/old1.txt").is_none());
+        assert!(merged.get(b"opaque_dir/nested/old2.txt").is_none());
+        assert!(merged.get(b"replaced_with_dir/inside.txt").is_none());
+
+        let mut actual: HashMap<PathBuf, usize> = prov;
+        assert_eq!(actual.remove(Path::new("keep.txt")), Some(0));
+        assert_eq!(actual.remove(Path::new("overwrite.txt")), Some(1));
+        assert_eq!(actual.remove(Path::new("added.txt")), Some(1));
+        assert_eq!(actual.remove(Path::new("opaque_dir/fresh.txt")), Some(1));
+        assert_eq!(actual.remove(Path::new("dir_to_file")), Some(1));
+        assert_eq!(
+            actual.remove(Path::new("replaced_with_dir/final.txt")),
+            Some(2)
+        );
+        assert!(
+            actual.is_empty(),
+            "unexpected leftover provenance keys: {actual:?}"
+        );
     }
 }
