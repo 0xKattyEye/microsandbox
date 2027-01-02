@@ -8,6 +8,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 #[cfg(windows)]
 use std::os::windows::io::RawHandle;
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -247,31 +249,76 @@ unsafe fn set_nonblock_cloexec(fd: RawFd) {
 }
 
 #[cfg(unix)]
-fn wait_timeout(pipe: &WakePipe, timeout: Duration) -> bool {
-    let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-    poll_fd_readable_timeout(pipe.as_raw_fd(), timeout_ms)
+enum PollOutcome {
+    Ready,
+    TimedOut,
+    Interrupted,
+    Error,
 }
 
 #[cfg(unix)]
-fn poll_fd_readable_timeout(fd: RawFd, timeout_ms: i32) -> bool {
-    loop {
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: pfd is a valid stack-allocated pollfd.
-        let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if ret > 0 {
-            return true;
-        }
-        if ret == 0 {
-            return false;
-        }
+fn wait_timeout(pipe: &WakePipe, timeout: Duration) -> bool {
+    poll_fd_readable_timeout(pipe.as_raw_fd(), timeout)
+}
 
-        let errno = std::io::Error::last_os_error();
-        if errno.raw_os_error() != Some(libc::EINTR) {
-            return false;
+#[cfg(unix)]
+fn poll_fd_readable_once(fd: RawFd, timeout_ms: i32) -> PollOutcome {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: pfd is a valid stack-allocated pollfd.
+    let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if ret > 0 {
+        return if pfd.revents & libc::POLLIN != 0 {
+            PollOutcome::Ready
+        } else {
+            PollOutcome::Error
+        };
+    }
+    if ret == 0 {
+        return PollOutcome::TimedOut;
+    }
+
+    let errno = std::io::Error::last_os_error();
+    if errno.raw_os_error() == Some(libc::EINTR) {
+        PollOutcome::Interrupted
+    } else {
+        PollOutcome::Error
+    }
+}
+
+#[cfg(unix)]
+fn poll_fd_readable_timeout(fd: RawFd, timeout: Duration) -> bool {
+    if timeout.is_zero() {
+        return matches!(poll_fd_readable_once(fd, 0), PollOutcome::Ready);
+    }
+
+    let deadline = Instant::now().checked_add(timeout);
+    loop {
+        let slice_ms = match deadline {
+            Some(deadline) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let ms = remaining.as_nanos().div_ceil(1_000_000);
+                ms.min(i32::MAX as u128) as i32
+            }
+            None => i32::MAX,
+        };
+
+        match poll_fd_readable_once(fd, slice_ms) {
+            PollOutcome::Ready => return true,
+            PollOutcome::TimedOut => {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return false;
+                }
+            }
+            PollOutcome::Interrupted => {}
+            PollOutcome::Error => return false,
         }
     }
 }
@@ -390,5 +437,89 @@ mod tests {
         assert!(pipe.wait_timeout(Duration::from_secs(1)));
         pipe.drain();
         assert!(!pipe.wait_timeout(Duration::from_millis(1)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_timeout_does_not_reset_deadline_on_eintr() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use std::time::Instant;
+
+        static SIGUSR2_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static HANDLER_LOCK: Mutex<()> = Mutex::new(());
+
+        extern "C" fn handle_sigusr2(_sig: libc::c_int) {
+            SIGUSR2_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+
+        struct RestoreSigaction(libc::sigaction);
+        impl Drop for RestoreSigaction {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::sigaction(libc::SIGUSR2, &self.0, std::ptr::null_mut());
+                }
+            }
+        }
+
+        let _guard = HANDLER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = unsafe {
+            let mut new_action: libc::sigaction = std::mem::zeroed();
+            new_action.sa_sigaction = handle_sigusr2 as *const () as usize;
+            new_action.sa_flags = 0;
+            libc::sigemptyset(&mut new_action.sa_mask);
+
+            let mut old_action: libc::sigaction = std::mem::zeroed();
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR2, &new_action, &mut old_action),
+                0,
+                "install SIGUSR2 handler: {}",
+                std::io::Error::last_os_error()
+            );
+            RestoreSigaction(old_action)
+        };
+
+        let pipe = WakePipe::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+        let target_tid = unsafe { libc::pthread_self() };
+        let before = SIGUSR2_COUNT.load(Ordering::Relaxed);
+
+        let signaler = std::thread::spawn(move || {
+            for _ in 0..12 {
+                if stop_worker.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                if stop_worker.load(Ordering::Acquire) {
+                    break;
+                }
+                let rc = unsafe { libc::pthread_kill(target_tid, libc::SIGUSR2) };
+                if rc != 0 {
+                    break;
+                }
+            }
+        });
+
+        let start = Instant::now();
+        let woken = pipe.wait_timeout(Duration::from_millis(80));
+        let elapsed = start.elapsed();
+
+        stop.store(true, Ordering::Release);
+        signaler.join().unwrap();
+
+        let delivered = SIGUSR2_COUNT.load(Ordering::Relaxed).saturating_sub(before);
+
+        assert!(!woken);
+        assert!(
+            delivered >= 2,
+            "expected periodic SIGUSR2 signals during wait_timeout, got {delivered}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(160),
+            "wait_timeout(80ms) should honor its deadline under EINTR, took {elapsed:?}"
+        );
     }
 }
