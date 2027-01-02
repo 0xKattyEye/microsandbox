@@ -214,19 +214,26 @@ impl ExporterWorker {
         })
     }
 
-    /// Put a failed export's collections back at the front of the buffer so
-    /// the next flush attempt retries them. If the restored data plus what's
-    /// arrived since exceeds the buffer cap, oldest entries are dropped and
-    /// counted — repeated failures eventually shed old data rather than
-    /// growing unbounded.
-    fn restore_failed_batch(&mut self, batch: &MetricsExportBatch) {
+    /// Reclaim a failed export batch's collections into the front of the buffer so the next flush
+    /// attempt retries them. Moves the collections without cloning when this worker holds the sole
+    /// remaining `Arc` reference. If the restored data plus what arrived during export exceeds the
+    /// buffer cap, oldest entries are dropped and counted — repeated failures eventually shed old
+    /// data rather than growing unbounded.
+    fn restore_failed_batch(&mut self, batch_arc: Arc<MetricsExportBatch>) {
         let cap = self.config.max_buffered_collections;
-        let mut restored: VecDeque<MetricsCollection> = batch.collections.iter().cloned().collect();
+        let (mut restored, dropped_in_batch) = match Arc::try_unwrap(batch_arc) {
+            Ok(owned) => (
+                VecDeque::from(owned.collections),
+                owned.dropped_collection_count,
+            ),
+            Err(shared) => (
+                shared.collections.iter().cloned().collect(),
+                shared.dropped_collection_count,
+            ),
+        };
         restored.append(&mut self.buffer);
         self.buffer = restored;
-        self.dropped_count = self
-            .dropped_count
-            .saturating_add(batch.dropped_collection_count);
+        self.dropped_count = self.dropped_count.saturating_add(dropped_in_batch);
         while self.buffer.len() > cap {
             self.buffer.pop_front();
             self.dropped_count = self.dropped_count.saturating_add(1);
@@ -258,7 +265,7 @@ impl ExporterWorker {
         .and_then(|result| result);
 
         if result.is_err() {
-            self.restore_failed_batch(&batch_arc);
+            self.restore_failed_batch(batch_arc);
         }
         result
     }
@@ -479,12 +486,12 @@ mod tests {
     fn restore_failed_batch_prepends_collections() {
         let mut worker = worker_with_cap(3);
         worker.buffer_collection(collection(3));
-        let failed = MetricsExportBatch {
+        let failed = Arc::new(MetricsExportBatch {
             collections: vec![collection(1), collection(2)],
             dropped_collection_count: 0,
-        };
+        });
 
-        worker.restore_failed_batch(&failed);
+        worker.restore_failed_batch(failed);
         assert_eq!(sandbox_ids(&worker), vec![1, 2, 3]);
     }
 
@@ -492,13 +499,16 @@ mod tests {
     fn restore_failed_batch_caps_to_limit_and_carries_drop_count() {
         let mut worker = worker_with_cap(2);
         worker.buffer_collection(collection(9));
-        let failed = MetricsExportBatch {
+        let failed = Arc::new(MetricsExportBatch {
             collections: vec![collection(1), collection(2)],
             dropped_collection_count: 1,
-        };
+        });
+        // Hold a second reference to verify fallback cloning when Arc is still shared.
+        let shared = failed.clone();
 
-        worker.restore_failed_batch(&failed);
+        worker.restore_failed_batch(failed);
         assert_eq!(sandbox_ids(&worker), vec![2, 9]);
         assert_eq!(worker.dropped_count, 2);
+        drop(shared);
     }
 }

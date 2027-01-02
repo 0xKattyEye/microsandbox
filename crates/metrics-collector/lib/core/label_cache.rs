@@ -6,9 +6,12 @@
 //! sandbox restarts quickly enough to remain in consecutive snapshots.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
+    fmt,
     sync::Arc,
 };
+
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use crate::error::{MetricsCollectorError, MetricsCollectorResult};
 
@@ -56,10 +59,19 @@ impl LabelCache {
         sandbox_id: i32,
         config_json: &str,
     ) -> MetricsCollectorResult<Arc<LabelSet>> {
-        if let Some(entry) = self.by_sandbox_id.get(&sandbox_id)
-            && entry.config_json == config_json
-        {
-            return Ok(entry.labels.clone());
+        if let Some(entry) = self.by_sandbox_id.get_mut(&sandbox_id) {
+            if entry.config_json == config_json {
+                return Ok(entry.labels.clone());
+            }
+            let labels = Arc::new(extract_labels(config_json).map_err(|error| {
+                MetricsCollectorError::Custom(format!(
+                    "parse active config labels for sandbox id {sandbox_id}: {error}"
+                ))
+            })?);
+            entry.config_json.clear();
+            entry.config_json.push_str(config_json);
+            entry.labels = labels.clone();
+            return Ok(labels);
         }
 
         let labels = Arc::new(extract_labels(config_json).map_err(|error| {
@@ -88,24 +100,209 @@ impl LabelCache {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Streaming zero-DOM JSON extractor that validates the complete config document while skipping
+/// every field other than the top-level `"labels"` object via [`IgnoredAny`].
+///
+/// Semantics match deserializing into `serde_json::Value` and reading `config.get("labels")`:
+/// - Invalid JSON or trailing bytes are rejected.
+/// - Non-object top-level JSON values yield an empty label set.
+/// - When `"labels"` is present on a top-level object, it must be a JSON object whose values are
+///   all strings; duplicate keys use last-wins ordering.
 fn extract_labels(config_json: &str) -> Result<LabelSet, String> {
-    let config = serde_json::from_str::<serde_json::Value>(config_json)
-        .map_err(|error| format!("invalid JSON: {error}"))?;
-    let Some(labels) = config.get("labels") else {
-        return Ok(LabelSet::new());
+    let mut deserializer = serde_json::Deserializer::from_str(config_json);
+    let labels = match deserializer.deserialize_any(TopLevelConfigVisitor) {
+        Ok(Some(labels)) => labels,
+        Ok(None) => LabelSet::new(),
+        Err(error) => return Err(format!("invalid JSON: {error}")),
     };
-    let labels = labels
-        .as_object()
-        .ok_or_else(|| "labels must be an object".to_string())?;
+    deserializer
+        .end()
+        .map_err(|error| format!("invalid JSON: {error}"))?;
+    Ok(labels)
+}
 
-    let mut labels_by_key = BTreeMap::new();
-    for (key, value) in labels {
-        let value = value
-            .as_str()
-            .ok_or_else(|| format!("label {key:?} must have a string value"))?;
-        labels_by_key.insert(key.clone(), value.to_owned());
+enum TopKey {
+    Labels,
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for TopKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct TopKeyVisitor;
+        impl Visitor<'_> for TopKeyVisitor {
+            type Value = TopKey;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object key")
+            }
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(if value == "labels" {
+                    TopKey::Labels
+                } else {
+                    TopKey::Other
+                })
+            }
+        }
+        deserializer.deserialize_str(TopKeyVisitor)
     }
-    Ok(labels_by_key.into_iter().collect())
+}
+
+struct TopLevelConfigVisitor;
+
+impl<'de> Visitor<'de> for TopLevelConfigVisitor {
+    type Value = Option<LabelSet>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut last_labels: Option<Result<LabelSet, &'static str>> = None;
+        while let Some(key) = map.next_key::<TopKey>()? {
+            match key {
+                TopKey::Labels => {
+                    last_labels = Some(map.next_value_seed(LabelsFieldSeed)?);
+                }
+                TopKey::Other => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        match last_labels {
+            Some(Ok(set)) => Ok(Some(set)),
+            Some(Err(msg)) => Err(de::Error::custom(msg)),
+            None => Ok(None),
+        }
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct LabelsFieldSeed;
+
+impl<'de> DeserializeSeed<'de> for LabelsFieldSeed {
+    type Value = Result<LabelSet, &'static str>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(LabelsFieldVisitor)
+    }
+}
+
+struct LabelsFieldVisitor;
+
+impl<'de> Visitor<'de> for LabelsFieldVisitor {
+    type Value = Result<LabelSet, &'static str>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object mapping label keys to string values")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut pairs = LabelSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let value: String = map.next_value()?;
+            pairs.push((key, value));
+        }
+        Ok(Ok(normalize_label_pairs(pairs)))
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(Err("labels must be an object"))
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(Err("labels must be an object"))
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(Err("labels must be an object"))
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(Err("labels must be an object"))
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(Err("labels must be an object"))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Err("labels must be an object"))
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(Err("labels must be an object"))
+    }
+}
+
+/// Sort label pairs by key and coalesce duplicates keeping the last occurrence, matching
+/// `BTreeMap::insert` semantics without per-node heap allocation.
+fn normalize_label_pairs(mut pairs: LabelSet) -> LabelSet {
+    if pairs.len() <= 1 {
+        return pairs;
+    }
+    if pairs.windows(2).all(|w| w[0].0 < w[1].0) {
+        return pairs;
+    }
+    // Stable sort preserves last-wins order for duplicate keys.
+    pairs.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut write = 0;
+    for read in 0..pairs.len() {
+        if read + 1 < pairs.len() && pairs[read].0 == pairs[read + 1].0 {
+            continue;
+        }
+        if write != read {
+            pairs.swap(write, read);
+        }
+        write += 1;
+    }
+    pairs.truncate(write);
+    pairs
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -167,5 +364,49 @@ mod tests {
         cache.sync(&HashSet::from([2]));
 
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn streaming_parser_matches_serde_json_value_semantics() {
+        let mut cache = LabelCache::new();
+
+        // Large nested non-label payloads are skipped without allocating DOM nodes.
+        let big = format!(
+            r#"{{"mounts":[{{"src":"{}","dst":"/work"}}],"nested":{{"a":[1,2,3,true,null]}},"labels":{{"z":"1","a":"2","z":"3"}}}}"#,
+            "x".repeat(4096)
+        );
+        let parsed = cache.get_or_parse(1, &big).unwrap();
+        assert_eq!(
+            *parsed,
+            vec![
+                ("a".to_string(), "2".to_string()),
+                ("z".to_string(), "3".to_string()),
+            ]
+        );
+
+        // Non-object top-level JSON values yield an empty set (matching Value::get).
+        for raw in ["null", "[]", "[1,2,3]", "42", "\"hello\"", "true"] {
+            assert!(cache.get_or_parse(2, raw).unwrap().is_empty(), "raw={raw}");
+        }
+
+        // Non-object `labels` field is rejected.
+        for raw in [
+            r#"{"labels":null}"#,
+            r#"{"labels":[]}"#,
+            r#"{"labels":123}"#,
+            r#"{"labels":"bad"}"#,
+        ] {
+            assert!(cache.get_or_parse(3, raw).is_err(), "raw={raw}");
+        }
+
+        // Non-string label values, invalid JSON, and trailing tokens are rejected.
+        for raw in [
+            r#"{"labels":{"k":1}}"#,
+            r#"{"labels":{"k":null}}"#,
+            r#"{"labels":{"k":"v"}} trailing"#,
+            r#"{"unrelated": broken}"#,
+        ] {
+            assert!(cache.get_or_parse(4, raw).is_err(), "raw={raw}");
+        }
     }
 }

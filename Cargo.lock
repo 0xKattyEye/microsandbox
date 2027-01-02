@@ -4420,6 +4420,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "sea-orm",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",

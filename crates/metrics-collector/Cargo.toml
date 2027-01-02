@@ -43,6 +43,7 @@ microsandbox-db.workspace = true
 # Query traits (EntityTrait, ColumnTrait, QueryFilter) for the label lookup.
 sea-orm = { workspace = true }
 # Parse the effective sandbox config used for label enrichment.
+serde.workspace = true
 serde_json.workspace = true
 # Used by the binary to derive the shm registry name from `$MSB_HOME`.
 microsandbox-utils.workspace = true

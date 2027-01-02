@@ -124,6 +124,15 @@ struct IdentityAttributes {
     emit_pid: bool,
 }
 
+impl IdentityAttributes {
+    fn enabled_count(self) -> usize {
+        usize::from(self.emit_name)
+            + usize::from(self.emit_sandbox_id)
+            + usize::from(self.emit_run_id)
+            + usize::from(self.emit_pid)
+    }
+}
+
 impl Default for IdentityAttributes {
     /// `sandbox.name` + `sandbox.id` by default. `run_id` / `pid` are
     /// opt-in because they create a fresh series per sandbox restart,
@@ -138,6 +147,10 @@ impl Default for IdentityAttributes {
         }
     }
 }
+
+/// Upper bound on pooled `Vec<KeyValue>` buffers recycled between collections so
+/// transient sandbox spikes never pin unbounded memory.
+const MAX_ATTR_POOL: usize = 1024;
 
 #[derive(Clone, Debug)]
 struct SandboxMetricObservation {
@@ -163,8 +176,20 @@ struct SandboxMetricObservation {
     attrs: Vec<KeyValue>,
 }
 
+#[derive(Default, Debug)]
+struct ObservationsInner {
+    items: Vec<SandboxMetricObservation>,
+    /// Reusable attribute buffer shared by callbacks that append `reason=...`,
+    /// eliminating per-sandbox `Vec<KeyValue>` heap allocations.
+    scratch_attrs: Vec<KeyValue>,
+    /// Recycled `Vec<KeyValue>` buffers cleared between collections, bounded by `MAX_ATTR_POOL`.
+    attr_pool: Vec<Vec<KeyValue>>,
+    /// Monotonic clock reading captured once per collection pass rather than 3× per sandbox.
+    clock_now: Option<std::time::Duration>,
+}
+
 #[derive(Clone, Default, Debug)]
-struct SandboxMetricObservations(Arc<Mutex<Vec<SandboxMetricObservation>>>);
+struct SandboxMetricObservations(Arc<Mutex<ObservationsInner>>);
 
 /// Instruments describing the collector's own operation, shipped through
 /// the same OTLP pipeline so a user can query
@@ -192,6 +217,7 @@ pub struct OtelExporter {
     reader: SharedManualReader,
     otlp: Arc<OtlpMetricExporter>,
     observations: SandboxMetricObservations,
+    resource_metrics: Arc<tokio::sync::Mutex<ResourceMetrics>>,
     self_instruments: SelfInstruments,
     identity: IdentityAttributes,
 }
@@ -246,39 +272,106 @@ impl OtelExporter {
 }
 
 impl SandboxMetricObservation {
-    fn guest_memory_is_current(&self) -> bool {
+    fn guest_memory_is_current_at(&self, now: Option<std::time::Duration>) -> bool {
         self.guest_memory_validity
             .as_ref()
             .is_none_or(GuestMemoryValidity::is_current)
-            && self.guest_memory_observation.is_none_or(|report| {
-                guest_memory_clock().is_some_and(|now| report.is_fresh_at(now))
-            })
+            && self
+                .guest_memory_observation
+                .is_none_or(|report| now.is_some_and(|now| report.is_fresh_at(now)))
     }
 }
 
 impl SandboxMetricObservations {
+    fn recycle_items(inner: &mut ObservationsInner) {
+        for obs in inner.items.drain(..) {
+            if inner.attr_pool.len() < MAX_ATTR_POOL {
+                let mut attrs = obs.attrs;
+                attrs.clear();
+                inner.attr_pool.push(attrs);
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn replace(&self, next: Vec<SandboxMetricObservation>) {
-        let mut observations = self
+        let mut inner = self
             .0
             .lock()
             .expect("sandbox metric observations lock poisoned");
-        *observations = next;
+        Self::recycle_items(&mut inner);
+        inner.items = next;
+        inner.clock_now = guest_memory_clock();
+    }
+
+    fn replace_from_collection(
+        &self,
+        collection: &crate::core::MetricsCollection,
+        identity: &IdentityAttributes,
+    ) {
+        let now = guest_memory_clock();
+        let mut inner = self
+            .0
+            .lock()
+            .expect("sandbox metric observations lock poisoned");
+        Self::recycle_items(&mut inner);
+        inner.items.reserve(collection.sandboxes.len());
+        inner.clock_now = now;
+        for snapshot in &collection.sandboxes {
+            let labels = collection.labels.get(&snapshot.sandbox_id);
+            let mut attrs = inner.attr_pool.pop().unwrap_or_default();
+            build_attributes_into(snapshot, identity, labels.map(|l| l.as_slice()), &mut attrs);
+            inner.items.push(build_observation_at(snapshot, attrs, now));
+        }
     }
 
     fn clear(&self) {
-        let mut observations = self
+        let mut inner = self
             .0
             .lock()
             .expect("sandbox metric observations lock poisoned");
-        observations.clear();
+        Self::recycle_items(&mut inner);
+        inner.clock_now = None;
     }
 
-    fn with_observations<R>(&self, f: impl FnOnce(&[SandboxMetricObservation]) -> R) -> R {
-        let observations = self
+    fn with_observations<R>(
+        &self,
+        f: impl FnOnce(&[SandboxMetricObservation], Option<std::time::Duration>) -> R,
+    ) -> R {
+        let inner = self
             .0
             .lock()
             .expect("sandbox metric observations lock poisoned");
-        f(&observations)
+        f(&inner.items, inner.clock_now)
+    }
+
+    fn observe_with_reason(
+        &self,
+        reason_value: &'static str,
+        get_value: impl Fn(&SandboxMetricObservation) -> Option<u64>,
+        mut emit: impl FnMut(u64, &[KeyValue]),
+    ) {
+        let mut inner = self
+            .0
+            .lock()
+            .expect("sandbox metric observations lock poisoned");
+        let ObservationsInner {
+            items,
+            scratch_attrs,
+            ..
+        } = &mut *inner;
+        if !items.iter().any(|obs| get_value(obs).is_some()) {
+            return;
+        }
+        let reason = KeyValue::new("reason", reason_value);
+        for observation in items {
+            if let Some(value) = get_value(observation) {
+                scratch_attrs.clear();
+                scratch_attrs.extend(observation.attrs.iter().cloned());
+                scratch_attrs.push(reason.clone());
+                emit(value, scratch_attrs);
+            }
+        }
     }
 }
 
@@ -401,6 +494,7 @@ impl OtelExporterBuilder {
             reader,
             otlp: Arc::new(otlp_exporter),
             observations,
+            resource_metrics: Arc::new(tokio::sync::Mutex::new(ResourceMetrics::default())),
             self_instruments,
             identity: self.identity,
         })
@@ -425,7 +519,8 @@ impl MetricsExporter for OtelExporter {
 
         if batch.collections.is_empty() {
             self.observations.clear();
-            let result = collect_and_export_metrics(&self.reader, &self.otlp).await;
+            let result =
+                collect_and_export_metrics(&self.reader, &self.otlp, &self.resource_metrics).await;
             record_export_outcome(&self.self_instruments, &result);
             return result;
         }
@@ -434,19 +529,11 @@ impl MetricsExporter for OtelExporter {
         // Replace and export one collection at a time so a buffered flush
         // preserves every collected sample without retaining stopped sandboxes.
         for collection in &batch.collections {
-            let observations = collection
-                .sandboxes
-                .iter()
-                .map(|snapshot| {
-                    let labels = collection.labels.get(&snapshot.sandbox_id);
-                    let attrs =
-                        build_attributes(snapshot, &self.identity, labels.map(|l| l.as_slice()));
-                    build_observation(snapshot, attrs)
-                })
-                .collect();
-            self.observations.replace(observations);
+            self.observations
+                .replace_from_collection(collection, &self.identity);
 
-            let result = collect_and_export_metrics(&self.reader, &self.otlp).await;
+            let result =
+                collect_and_export_metrics(&self.reader, &self.otlp, &self.resource_metrics).await;
             self.observations.clear();
             record_export_outcome(&self.self_instruments, &result);
             result?;
@@ -519,13 +606,14 @@ fn build_otlp_exporter(
     result.map_err(|e| MetricsCollectorError::Custom(format!("otel exporter build failed: {e}")))
 }
 
-/// Invoke observable callbacks, collect the SDK pipeline, and ship its points.
-/// Collection is synchronous; the OTLP transport export is async.
+/// Invoke observable callbacks, collect the SDK pipeline into a reusable `ResourceMetrics`, and
+/// ship its points. Collection is synchronous; the OTLP transport export is async.
 async fn collect_and_export_metrics(
     reader: &SharedManualReader,
     otlp: &OtlpMetricExporter,
+    resource_metrics: &tokio::sync::Mutex<ResourceMetrics>,
 ) -> MetricsCollectorResult<()> {
-    let mut rm = ResourceMetrics::default();
+    let mut rm = resource_metrics.lock().await;
     reader
         .collect(&mut rm)
         .map_err(|e| MetricsCollectorError::Custom(format!("otel reader.collect failed: {e}")))?;
@@ -664,7 +752,7 @@ fn register_sandbox_instruments(meter: &Meter) -> SandboxMetricObservations {
         )
         .with_unit("1")
         .with_callback(move |observer| {
-            cpu_observations.with_observations(|observations| {
+            cpu_observations.with_observations(|observations, _| {
                 for observation in observations {
                     observer.observe(observation.cpu_utilization, &observation.attrs);
                 }
@@ -676,10 +764,10 @@ fn register_sandbox_instruments(meter: &Meter) -> SandboxMetricObservations {
         .with_description("Guest memory in use")
         .with_unit("By")
         .with_callback(move |observer| {
-            memory_usage_observations.with_observations(|observations| {
+            memory_usage_observations.with_observations(|observations, now| {
                 for observation in observations {
                     if let Some(value) = observation.memory_usage
-                        && observation.guest_memory_is_current()
+                        && observation.guest_memory_is_current_at(now)
                     {
                         observer.observe(value, &observation.attrs);
                     }
@@ -692,10 +780,10 @@ fn register_sandbox_instruments(meter: &Meter) -> SandboxMetricObservations {
         .with_description("Guest-reported usable memory capacity")
         .with_unit("By")
         .with_callback(move |observer| {
-            memory_total_observations.with_observations(|observations| {
+            memory_total_observations.with_observations(|observations, now| {
                 for observation in observations {
                     if let Some(value) = observation.memory_total
-                        && observation.guest_memory_is_current()
+                        && observation.guest_memory_is_current_at(now)
                     {
                         observer.observe(value, &observation.attrs);
                     }
@@ -708,10 +796,10 @@ fn register_sandbox_instruments(meter: &Meter) -> SandboxMetricObservations {
         .with_description("Guest-reported memory available for workloads")
         .with_unit("By")
         .with_callback(move |observer| {
-            memory_available_observations.with_observations(|observations| {
+            memory_available_observations.with_observations(|observations, now| {
                 for observation in observations {
                     if let Some(value) = observation.memory_available
-                        && observation.guest_memory_is_current()
+                        && observation.guest_memory_is_current_at(now)
                     {
                         observer.observe(value, &observation.attrs);
                     }
@@ -724,7 +812,7 @@ fn register_sandbox_instruments(meter: &Meter) -> SandboxMetricObservations {
         .with_description("Guest memory limit")
         .with_unit("By")
         .with_callback(move |observer| {
-            memory_limit_observations.with_observations(|observations| {
+            memory_limit_observations.with_observations(|observations, _| {
                 for observation in observations {
                     observer.observe(observation.memory_limit, &observation.attrs);
                 }
@@ -736,7 +824,7 @@ fn register_sandbox_instruments(meter: &Meter) -> SandboxMetricObservations {
         .with_description("Host-resident guest memory")
         .with_unit("By")
         .with_callback(move |observer| {
-            memory_host_resident_observations.with_observations(|observations| {
+            memory_host_resident_observations.with_observations(|observations, _| {
                 for observation in observations {
                     if let Some(value) = observation.memory_host_resident {
                         observer.observe(value, &observation.attrs);
@@ -750,7 +838,7 @@ fn register_sandbox_instruments(meter: &Meter) -> SandboxMetricObservations {
         .with_description("Cumulative disk bytes read by the sandbox process")
         .with_unit("By")
         .with_callback(move |observer| {
-            disk_read_observations.with_observations(|observations| {
+            disk_read_observations.with_observations(|observations, _| {
                 for observation in observations {
                     observer.observe(observation.disk_bytes_read, &observation.attrs);
                 }
@@ -762,7 +850,7 @@ fn register_sandbox_instruments(meter: &Meter) -> SandboxMetricObservations {
         .with_description("Cumulative disk bytes written by the sandbox process")
         .with_unit("By")
         .with_callback(move |observer| {
-            disk_write_observations.with_observations(|observations| {
+            disk_write_observations.with_observations(|observations, _| {
                 for observation in observations {
                     observer.observe(observation.disk_bytes_written, &observation.attrs);
                 }
@@ -774,7 +862,7 @@ fn register_sandbox_instruments(meter: &Meter) -> SandboxMetricObservations {
         .with_description("Cumulative network bytes delivered from the runtime to the guest")
         .with_unit("By")
         .with_callback(move |observer| {
-            network_received_observations.with_observations(|observations| {
+            network_received_observations.with_observations(|observations, _| {
                 for observation in observations {
                     observer.observe(observation.network_bytes_received, &observation.attrs);
                 }
@@ -786,7 +874,7 @@ fn register_sandbox_instruments(meter: &Meter) -> SandboxMetricObservations {
         .with_description("Cumulative network bytes transmitted from the guest into the runtime")
         .with_unit("By")
         .with_callback(move |observer| {
-            network_sent_observations.with_observations(|observations| {
+            network_sent_observations.with_observations(|observations, _| {
                 for observation in observations {
                     observer.observe(observation.network_bytes_sent, &observation.attrs);
                 }
@@ -799,15 +887,11 @@ fn register_sandbox_instruments(meter: &Meter) -> SandboxMetricObservations {
         .with_description("Cumulative published TCP connections rejected by the admission queue")
         .with_unit("{connection}")
         .with_callback(move |observer| {
-            inbound_rejected_observations.with_observations(|observations| {
-                for observation in observations {
-                    if let Some(rejected) = observation.inbound_tcp_rejected {
-                        let mut attrs = observation.attrs.clone();
-                        attrs.push(KeyValue::new("reason", "connection_limit"));
-                        observer.observe(rejected, &attrs);
-                    }
-                }
-            });
+            inbound_rejected_observations.observe_with_reason(
+                "connection_limit",
+                |obs| obs.inbound_tcp_rejected,
+                |rejected, attrs| observer.observe(rejected, attrs),
+            );
         })
         .build();
 
@@ -818,15 +902,11 @@ fn register_sandbox_instruments(meter: &Meter) -> SandboxMetricObservations {
         )
         .with_unit("{connection}")
         .with_callback(move |observer| {
-            outbound_rejected_observations.with_observations(|observations| {
-                for observation in observations {
-                    if let Some(value) = observation.outbound_tcp_rejected {
-                        let mut attrs = observation.attrs.clone();
-                        attrs.push(KeyValue::new("reason", "connection_limit"));
-                        observer.observe(value, &attrs);
-                    }
-                }
-            });
+            outbound_rejected_observations.observe_with_reason(
+                "connection_limit",
+                |obs| obs.outbound_tcp_rejected,
+                |value, attrs| observer.observe(value, attrs),
+            );
         })
         .build();
 
@@ -835,15 +915,11 @@ fn register_sandbox_instruments(meter: &Meter) -> SandboxMetricObservations {
         .with_description("Cumulative outbound UDP sessions evicted to enforce the session cap")
         .with_unit("{session}")
         .with_callback(move |observer| {
-            outbound_evicted_observations.with_observations(|observations| {
-                for observation in observations {
-                    if let Some(value) = observation.outbound_udp_evicted {
-                        let mut attrs = observation.attrs.clone();
-                        attrs.push(KeyValue::new("reason", "session_limit"));
-                        observer.observe(value, &attrs);
-                    }
-                }
-            });
+            outbound_evicted_observations.observe_with_reason(
+                "session_limit",
+                |obs| obs.outbound_udp_evicted,
+                |value, attrs| observer.observe(value, attrs),
+            );
         })
         .build();
 
@@ -852,7 +928,7 @@ fn register_sandbox_instruments(meter: &Meter) -> SandboxMetricObservations {
         .with_description("Guest-visible used bytes on the OCI upper filesystem")
         .with_unit("By")
         .with_callback(move |observer| {
-            upper_used_observations.with_observations(|observations| {
+            upper_used_observations.with_observations(|observations, _| {
                 for observation in observations {
                     if let Some(value) = observation.upper_used {
                         observer.observe(value, &observation.attrs);
@@ -868,7 +944,7 @@ fn register_sandbox_instruments(meter: &Meter) -> SandboxMetricObservations {
         )
         .with_unit("By")
         .with_callback(move |observer| {
-            upper_free_observations.with_observations(|observations| {
+            upper_free_observations.with_observations(|observations, _| {
                 for observation in observations {
                     if let Some(value) = observation.upper_free {
                         observer.observe(value, &observation.attrs);
@@ -882,7 +958,7 @@ fn register_sandbox_instruments(meter: &Meter) -> SandboxMetricObservations {
         .with_description("Host-allocated bytes for the writable upper image")
         .with_unit("By")
         .with_callback(move |observer| {
-            upper_host_allocated_observations.with_observations(|observations| {
+            upper_host_allocated_observations.with_observations(|observations, _| {
                 for observation in observations {
                     if let Some(value) = observation.upper_host_allocated {
                         observer.observe(value, &observation.attrs);
@@ -896,7 +972,7 @@ fn register_sandbox_instruments(meter: &Meter) -> SandboxMetricObservations {
         .with_description("Sandbox uptime at the moment of sampling")
         .with_unit("s")
         .with_callback(move |observer| {
-            uptime_observations.with_observations(|observations| {
+            uptime_observations.with_observations(|observations, _| {
                 for observation in observations {
                     observer.observe(observation.uptime, &observation.attrs);
                 }
@@ -914,13 +990,29 @@ fn register_sandbox_instruments(meter: &Meter) -> SandboxMetricObservations {
 /// identity), NOT as OTel `Resource` attributes — the `Resource` is fixed per
 /// MeterProvider and shared across every sandbox, so per-sandbox labels there
 /// would leak across series.
+#[cfg(test)]
 fn build_attributes(
     snapshot: &SandboxMetricSnapshot,
     identity: &IdentityAttributes,
     labels: Option<&[(String, String)]>,
 ) -> Vec<KeyValue> {
-    let label_count = labels.map_or(0, <[_]>::len);
-    let mut attrs = Vec::with_capacity(4 + label_count);
+    let mut attrs = Vec::new();
+    build_attributes_into(snapshot, identity, labels, &mut attrs);
+    attrs
+}
+
+fn build_attributes_into(
+    snapshot: &SandboxMetricSnapshot,
+    identity: &IdentityAttributes,
+    labels: Option<&[(String, String)]>,
+    attrs: &mut Vec<KeyValue>,
+) {
+    attrs.clear();
+    let label_slice = labels.unwrap_or(&[]);
+    let needed = identity.enabled_count() + label_slice.len();
+    if attrs.capacity() < needed {
+        attrs.reserve(needed - attrs.len());
+    }
     if identity.emit_name {
         attrs.push(KeyValue::new("sandbox.name", snapshot.name.clone()));
     }
@@ -933,13 +1025,13 @@ fn build_attributes(
     if identity.emit_pid {
         attrs.push(KeyValue::new("sandbox.pid", i64::from(snapshot.pid)));
     }
-    for (key, value) in labels.unwrap_or(&[]) {
+    for (key, value) in label_slice {
         attrs.push(KeyValue::new(key.clone(), value.clone()));
     }
-    attrs
 }
 
 /// Build one snapshot's current observable values.
+#[cfg(test)]
 fn build_observation(
     snapshot: &SandboxMetricSnapshot,
     attrs: Vec<KeyValue>,
@@ -1521,5 +1613,61 @@ mod tests {
                 "{metric} survived an empty collection"
             );
         }
+    }
+
+    #[test]
+    fn reused_resource_metrics_and_pooled_attributes_drop_stopped_sandboxes() {
+        let (_provider, reader, observations) = test_reader();
+        let mut rm = ResourceMetrics::default();
+
+        let mut c1 = crate::core::MetricsCollection {
+            collected_at: chrono::Utc::now(),
+            sandboxes: vec![snapshot()],
+            labels: crate::core::SandboxLabels::new(),
+        };
+        let mut second = snapshot();
+        second.sandbox_id = 8;
+        second.name = "worker".into();
+        c1.sandboxes.push(second);
+        c1.labels
+            .insert(7, Arc::new(vec![("team".to_string(), "infra".to_string())]));
+
+        observations.replace_from_collection(&c1, &IdentityAttributes::default());
+        reader.collect(&mut rm).unwrap();
+        assert_eq!(metric_point_count(&rm, "microsandbox.cpu.utilization"), 2);
+        assert_eq!(
+            metric_point_count(&rm, "microsandbox.network.inbound_tcp.rejected"),
+            2
+        );
+        assert_eq!(
+            metric_point_count(&rm, "microsandbox.network.outbound_udp.evicted"),
+            2
+        );
+
+        // Reuse the same `ResourceMetrics` across ticks when sandboxes drop to 1, then 0.
+        let c2 = crate::core::MetricsCollection {
+            collected_at: chrono::Utc::now(),
+            sandboxes: vec![snapshot()],
+            labels: crate::core::SandboxLabels::new(),
+        };
+        observations.replace_from_collection(&c2, &IdentityAttributes::default());
+        reader.collect(&mut rm).unwrap();
+        assert_eq!(metric_point_count(&rm, "microsandbox.cpu.utilization"), 1);
+        assert_eq!(
+            metric_point_count(&rm, "microsandbox.network.inbound_tcp.rejected"),
+            1
+        );
+
+        observations.clear();
+        reader.collect(&mut rm).unwrap();
+        assert_eq!(metric_point_count(&rm, "microsandbox.cpu.utilization"), 0);
+        assert_eq!(
+            metric_point_count(&rm, "microsandbox.network.inbound_tcp.rejected"),
+            0
+        );
+        assert!(
+            observations.0.lock().unwrap().attr_pool.len() <= MAX_ATTR_POOL,
+            "pooled attribute buffers must stay bounded"
+        );
     }
 }

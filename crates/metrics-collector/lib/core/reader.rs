@@ -33,14 +33,17 @@ pub(crate) type CollectFn =
 /// reads its active snapshot. Returns an empty collection if the registry
 /// hasn't been created yet (no sandboxes running).
 pub(crate) fn registry_collect_fn(registries: Vec<(String, u32)>) -> CollectFn {
+    let registries: Arc<[(String, u32)]> = registries.into();
     Arc::new(move || {
-        let registries = registries.clone();
+        let registries = Arc::clone(&registries);
         Box::pin(async move {
             let collected_at = chrono::Utc::now();
             let mut snapshots = Vec::new();
+            let mut active_registries = 0usize;
 
-            for (name, abi_version) in registries {
-                let registry = match MetricsRegistryReader::open(&name, abi_version) {
+            for (name, abi_version) in registries.iter() {
+                let abi_version = *abi_version;
+                let registry = match MetricsRegistryReader::open(name, abi_version) {
                     Ok(registry) => registry,
                     Err(MetricsError::Io(ref error))
                         if error.kind() == std::io::ErrorKind::NotFound
@@ -60,12 +63,17 @@ pub(crate) fn registry_collect_fn(registries: Vec<(String, u32)>) -> CollectFn {
                     Err(error) => return Err(error.into()),
                 };
 
+                active_registries += 1;
                 for snapshot in registry.active_snapshot()? {
                     snapshots.push((abi_version, SandboxMetricSnapshot::from(snapshot)));
                 }
             }
 
-            let sandboxes = merge_snapshots(snapshots);
+            let sandboxes = if active_registries <= 1 {
+                merge_single_registry_snapshots(snapshots)
+            } else {
+                merge_snapshots(snapshots)
+            };
 
             Ok(MetricsCollection {
                 collected_at,
@@ -74,6 +82,46 @@ pub(crate) fn registry_collect_fn(registries: Vec<(String, u32)>) -> CollectFn {
             })
         })
     })
+}
+
+fn merge_single_registry_snapshots(
+    snapshots: impl IntoIterator<Item = (u32, SandboxMetricSnapshot)>,
+) -> Vec<SandboxMetricSnapshot> {
+    let mut snapshots: Vec<SandboxMetricSnapshot> = snapshots
+        .into_iter()
+        .map(|(_, snapshot)| snapshot)
+        .collect();
+    // Stable sort on `(sandbox_id, run_id)` preserves input order for equal identities so
+    // keeping the last entry of any duplicate run matches `HashMap::insert` last-wins semantics.
+    snapshots.sort_by(|left, right| {
+        (left.sandbox_id, left.run_id).cmp(&(right.sandbox_id, right.run_id))
+    });
+    let mut had_dups = false;
+    let mut write = 0;
+    for read in 0..snapshots.len() {
+        if read + 1 < snapshots.len()
+            && snapshots[read].sandbox_id == snapshots[read + 1].sandbox_id
+            && snapshots[read].run_id == snapshots[read + 1].run_id
+        {
+            had_dups = true;
+            continue;
+        }
+        if write != read {
+            snapshots.swap(write, read);
+        }
+        write += 1;
+    }
+    snapshots.truncate(write);
+    if had_dups {
+        snapshots.sort_by(|left, right| {
+            (left.sandbox_id, left.run_id, &left.name).cmp(&(
+                right.sandbox_id,
+                right.run_id,
+                &right.name,
+            ))
+        });
+    }
+    snapshots
 }
 
 fn merge_snapshots(
@@ -226,6 +274,25 @@ mod tests {
         assert_eq!(snapshots.len(), 2);
         assert_eq!(snapshots[0].name, "current");
         assert_eq!(snapshots[1].name, "legacy-only");
+    }
+
+    #[test]
+    fn single_registry_merge_sorts_and_deduplicates_last_wins() {
+        let snapshots = merge_single_registry_snapshots([
+            (REGISTRY_ABI_VERSION, snapshot(2, 20, "b")),
+            (REGISTRY_ABI_VERSION, snapshot(1, 10, "z-first")),
+            (REGISTRY_ABI_VERSION, snapshot(1, 10, "a-second")),
+        ]);
+
+        assert_eq!(snapshots.len(), 2);
+        assert_eq!(
+            (snapshots[0].sandbox_id, snapshots[0].name.as_str()),
+            (1, "a-second")
+        );
+        assert_eq!(
+            (snapshots[1].sandbox_id, snapshots[1].name.as_str()),
+            (2, "b")
+        );
     }
 
     #[tokio::test]
