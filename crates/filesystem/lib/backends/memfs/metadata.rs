@@ -46,38 +46,44 @@ pub(crate) fn do_setattr(
     }
 
     let node = inode::get_node(fs, ino)?;
-    let mut meta = node.meta.write().unwrap();
 
-    // Handle size changes (truncate/extend).
-    if valid.contains(SetattrValid::SIZE) {
-        if let InodeContent::RegularFile { ref data } = node.content {
-            let old_len = {
-                let d = data.read().unwrap();
-                d.len() as u64
-            };
-            if attr.st_size < 0 {
-                return Err(platform::einval());
-            }
-            let new_len = attr.st_size as u64;
-            if new_len > i64::MAX as u64 {
-                return Err(platform::efbig());
-            }
-            let new_len_usize = usize::try_from(new_len).map_err(|_| platform::efbig())?;
-
-            if new_len < old_len {
-                let mut d = data.write().unwrap();
-                d.truncate(new_len_usize);
-                inode::release_bytes(fs, old_len - new_len);
-            } else if new_len > old_len {
-                let growth = new_len - old_len;
-                inode::reserve_bytes(fs, growth)?;
-                let mut d = data.write().unwrap();
-                d.resize(new_len_usize, 0);
-            }
-            meta.size = new_len;
-        } else {
+    // Handle size changes (truncate/extend) before taking `node.meta` so the
+    // lock order (`data` -> `meta`) matches `do_open(O_TRUNC)`, `do_write`,
+    // and `do_fallocate`, and `old_len` is read under the same `data.write()`
+    // critical section that resizes the buffer and adjusts capacity.
+    let (data_guard, resized_len) = if valid.contains(SetattrValid::SIZE) {
+        let InodeContent::RegularFile { ref data } = node.content else {
+            return Err(platform::einval());
+        };
+        if attr.st_size < 0 {
             return Err(platform::einval());
         }
+        let new_len = attr.st_size as u64;
+        if new_len > i64::MAX as u64 {
+            return Err(platform::efbig());
+        }
+        let new_len_usize = usize::try_from(new_len).map_err(|_| platform::efbig())?;
+
+        let mut d = data.write().unwrap();
+        let old_len = d.len() as u64;
+
+        if new_len < old_len {
+            d.truncate(new_len_usize);
+            inode::release_bytes(fs, old_len - new_len);
+        } else if new_len > old_len {
+            let growth = new_len - old_len;
+            inode::reserve_bytes(fs, growth)?;
+            d.resize(new_len_usize, 0);
+        }
+
+        (Some(d), Some(new_len))
+    } else {
+        (None, None)
+    };
+
+    let mut meta = node.meta.write().unwrap();
+    if let Some(new_len) = resized_len {
+        meta.size = new_len;
     }
 
     // Handle mode changes (preserve file type bits).
@@ -126,6 +132,8 @@ pub(crate) fn do_setattr(
     meta.ctime = inode::current_time();
 
     let st = inode::build_stat_from_meta(ino, &meta);
+    drop(meta);
+    drop(data_guard);
     Ok((st, fs.cfg.attr_timeout))
 }
 

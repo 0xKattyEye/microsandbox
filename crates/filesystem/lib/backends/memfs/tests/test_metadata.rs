@@ -424,3 +424,129 @@ fn test_access_f_ok() {
         .access(MemFsTestSandbox::ctx(), 999999, libc::F_OK as u32);
     MemFsTestSandbox::assert_errno(result, LINUX_EBADF);
 }
+
+#[test]
+fn test_setattr_size_concurrent_accounting_matches_actual_len() {
+    use std::sync::{Arc, Barrier, atomic::Ordering, mpsc};
+    use std::time::Duration;
+
+    let sb = Arc::new(MemFsTestSandbox::with_capacity(1024 * 1024));
+    let ino = sb.fuse_create_root("concurrent_size.txt").unwrap().0.inode;
+
+    let barrier = Arc::new(Barrier::new(2));
+    let (tx, rx) = mpsc::channel();
+
+    let mut handles = Vec::new();
+    for target_size in [4096i64, 8192i64] {
+        let sb = Arc::clone(&sb);
+        let barrier = Arc::clone(&barrier);
+        let tx = tx.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let mut attr: stat64 = unsafe { std::mem::zeroed() };
+            for _ in 0..500 {
+                attr.st_size = target_size;
+                if let Err(err) =
+                    sb.fs
+                        .setattr(MemFsTestSandbox::ctx(), ino, attr, None, SetattrValid::SIZE)
+                {
+                    let _ = tx.send(Err(err));
+                    return;
+                }
+                attr.st_size = 0;
+                if let Err(err) =
+                    sb.fs
+                        .setattr(MemFsTestSandbox::ctx(), ino, attr, None, SetattrValid::SIZE)
+                {
+                    let _ = tx.send(Err(err));
+                    return;
+                }
+            }
+            let _ = tx.send(Ok(()));
+        }));
+    }
+    drop(tx);
+
+    for _ in 0..2 {
+        let res = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("concurrent setattr(SIZE) must not deadlock");
+        res.expect("concurrent setattr(SIZE) must not fail with spurious ENOSPC");
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let (st, _) = sb.fs.getattr(MemFsTestSandbox::ctx(), ino, None).unwrap();
+    let used = sb.fs.used_bytes.load(Ordering::Relaxed);
+    assert_eq!(st.st_size, 0);
+    assert_eq!(
+        used, 0,
+        "used_bytes ({used}) must match final file size (0) after concurrent setattr(SIZE)"
+    );
+}
+
+#[test]
+fn test_setattr_size_concurrent_with_open_trunc_does_not_deadlock() {
+    use std::sync::{Arc, Barrier, atomic::Ordering, mpsc};
+    use std::time::Duration;
+
+    let sb = Arc::new(MemFsTestSandbox::with_capacity(1024 * 1024));
+    let ino = sb.fuse_create_root("trunc_race.txt").unwrap().0.inode;
+
+    let barrier = Arc::new(Barrier::new(2));
+    let (tx, rx) = mpsc::channel();
+
+    let sb_a = Arc::clone(&sb);
+    let barrier_a = Arc::clone(&barrier);
+    let tx_a = tx.clone();
+    let t1 = std::thread::spawn(move || {
+        barrier_a.wait();
+        let mut attr: stat64 = unsafe { std::mem::zeroed() };
+        for _ in 0..2000 {
+            attr.st_size = 4096;
+            sb_a.fs
+                .setattr(MemFsTestSandbox::ctx(), ino, attr, None, SetattrValid::SIZE)
+                .unwrap();
+        }
+        let _ = tx_a.send(());
+    });
+
+    let sb_b = Arc::clone(&sb);
+    let barrier_b = Arc::clone(&barrier);
+    let tx_b = tx;
+    let t2 = std::thread::spawn(move || {
+        barrier_b.wait();
+        for _ in 0..2000 {
+            let (handle, _) = sb_b
+                .fuse_open(ino, libc::O_RDWR as u32 | libc::O_TRUNC as u32)
+                .unwrap();
+            sb_b.fs
+                .release(
+                    MemFsTestSandbox::ctx(),
+                    ino,
+                    0,
+                    handle.unwrap(),
+                    false,
+                    false,
+                    None,
+                )
+                .unwrap();
+        }
+        let _ = tx_b.send(());
+    });
+
+    for _ in 0..2 {
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("concurrent setattr(SIZE) and open(O_TRUNC) deadlocked");
+    }
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    let mut zero: stat64 = unsafe { std::mem::zeroed() };
+    zero.st_size = 0;
+    sb.fs
+        .setattr(MemFsTestSandbox::ctx(), ino, zero, None, SetattrValid::SIZE)
+        .unwrap();
+    assert_eq!(sb.fs.used_bytes.load(Ordering::Relaxed), 0);
+}
