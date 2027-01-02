@@ -13,6 +13,7 @@ use crate::{
     bulk::{BULK_HEADER_SIZE, BulkFlow, BulkKind, BulkRecord, MAX_BULK_RECORD_PAYLOAD},
     error::{ProtocolError, ProtocolResult},
     message::{FLAG_BULK, FRAME_HEADER_SIZE, Message, MessageType},
+    wire,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -81,10 +82,13 @@ pub fn encode_raw_to_buf(frame: &RawFrame, buf: &mut Vec<u8>) -> ProtocolResult<
         });
     }
 
-    buf.reserve(4 + frame_len as usize);
-    buf.extend_from_slice(&frame_len.to_be_bytes());
-    buf.extend_from_slice(&frame.id.to_be_bytes());
-    buf.push(frame.flags);
+    let mut header = [0u8; 4 + FRAME_HEADER_SIZE];
+    header[..4].copy_from_slice(&frame_len.to_be_bytes());
+    header[4..8].copy_from_slice(&frame.id.to_be_bytes());
+    header[8] = frame.flags;
+
+    buf.reserve(header.len() + frame.body.len());
+    buf.extend_from_slice(&header);
     buf.extend_from_slice(&frame.body);
     Ok(())
 }
@@ -100,7 +104,7 @@ pub fn try_decode_raw_from_buf(buf: &mut Vec<u8>) -> ProtocolResult<Option<RawFr
         return Ok(None);
     }
 
-    let frame_len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let frame_len = u32::from_be_bytes(buf[..4].try_into().unwrap());
 
     if frame_len > MAX_FRAME_SIZE {
         return Err(ProtocolError::FrameTooLarge {
@@ -123,11 +127,15 @@ pub fn try_decode_raw_from_buf(buf: &mut Vec<u8>) -> ProtocolResult<Option<RawFr
         });
     }
 
-    let id = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    let id = u32::from_be_bytes(buf[4..8].try_into().unwrap());
     let flags = buf[8];
     let body = buf[4 + FRAME_HEADER_SIZE..total].to_vec();
 
-    buf.drain(..total);
+    if total == buf.len() {
+        buf.clear();
+    } else {
+        buf.drain(..total);
+    }
     Ok(Some(RawFrame { id, flags, body }))
 }
 
@@ -276,6 +284,10 @@ pub fn try_decode_from_bytes(buf: &mut BytesMut) -> ProtocolResult<Option<Messag
 /// Decode only the message kind from an encoded control body, without
 /// copying its payload. Returns `None` when the body is not a CBOR envelope.
 pub fn peek_message_type(body: &[u8]) -> Option<MessageType> {
+    if let Some(kind) = wire::peek_message_type_fast(body) {
+        return Some(kind);
+    }
+
     #[derive(serde::Deserialize)]
     struct Kind {
         t: MessageType,
@@ -290,16 +302,24 @@ pub fn peek_message_type(body: &[u8]) -> Option<MessageType> {
 ///
 /// Frame format: `[len: u32 BE][id: u32 BE][flags: u8][CBOR(v, t, p)]`
 pub fn encode_to_buf(msg: &Message, buf: &mut Vec<u8>) -> ProtocolResult<()> {
-    let mut body = Vec::new();
-    ciborium::into_writer(msg, &mut body)?;
-    encode_raw_to_buf(
-        &RawFrame {
-            id: msg.id,
-            flags: msg.flags,
-            body,
-        },
-        buf,
-    )
+    let frame_len = wire::message_frame_len(msg);
+    let frame_len_u32 = u32::try_from(frame_len).map_err(|_| ProtocolError::FrameTooLarge {
+        size: u32::MAX,
+        max: MAX_FRAME_SIZE,
+    })?;
+    if frame_len_u32 > MAX_FRAME_SIZE {
+        return Err(ProtocolError::FrameTooLarge {
+            size: frame_len_u32,
+            max: MAX_FRAME_SIZE,
+        });
+    }
+
+    let mut header = [0u8; 64];
+    let header_len = wire::encode_message_prefix(msg, &mut header);
+    buf.reserve(header_len + msg.p.len());
+    buf.extend_from_slice(&header[..header_len]);
+    buf.extend_from_slice(&msg.p);
+    Ok(())
 }
 
 /// Tries to decode a complete message from a byte buffer.
@@ -313,7 +333,7 @@ pub fn try_decode_from_buf(buf: &mut Vec<u8>) -> ProtocolResult<Option<Message>>
         return Ok(None);
     }
 
-    let frame_len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let frame_len = u32::from_be_bytes(buf[..4].try_into().unwrap());
 
     if frame_len > MAX_FRAME_SIZE {
         return Err(ProtocolError::FrameTooLarge {
@@ -330,7 +350,11 @@ pub fn try_decode_from_buf(buf: &mut Vec<u8>) -> ProtocolResult<Option<Message>>
     }
 
     let msg = decode_message_frame(&buf[..total])?;
-    buf.drain(..total);
+    if total == buf.len() {
+        buf.clear();
+    } else {
+        buf.drain(..total);
+    }
     Ok(Some(msg))
 }
 
@@ -349,22 +373,28 @@ pub async fn write_message<W: AsyncWrite + Unpin>(
     writer: &mut W,
     message: &Message,
 ) -> ProtocolResult<()> {
-    let mut body = Vec::new();
-    ciborium::into_writer(message, &mut body)?;
-    write_raw_frame(
-        writer,
-        &RawFrame {
-            id: message.id,
-            flags: message.flags,
-            body,
-        },
-    )
-    .await
+    let frame_len = wire::message_frame_len(message);
+    let frame_len_u32 = u32::try_from(frame_len).map_err(|_| ProtocolError::FrameTooLarge {
+        size: u32::MAX,
+        max: MAX_FRAME_SIZE,
+    })?;
+    if frame_len_u32 > MAX_FRAME_SIZE {
+        return Err(ProtocolError::FrameTooLarge {
+            size: frame_len_u32,
+            max: MAX_FRAME_SIZE,
+        });
+    }
+
+    let mut header = [0u8; 64];
+    let header_len = wire::encode_message_prefix(message, &mut header);
+    write_header_and_body_all(writer, &header[..header_len], &message.p).await?;
+    writer.flush().await?;
+    Ok(())
 }
 
 /// Decodes a [`RawFrame`] into a typed [`Message`] by CBOR-deserializing the body.
 pub fn raw_frame_to_message(frame: RawFrame) -> ProtocolResult<Message> {
-    let mut msg: Message = ciborium::from_reader(&frame.body[..])?;
+    let mut msg = decode_message_body(&frame.body)?;
     msg.id = frame.id;
     msg.flags = frame.flags;
     Ok(msg)
@@ -379,7 +409,7 @@ pub fn decode_message_frame(frame: &[u8]) -> ProtocolResult<Message> {
         return Err(ProtocolError::UnexpectedEof);
     }
 
-    let frame_len = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]);
+    let frame_len = u32::from_be_bytes(frame[..4].try_into().unwrap());
     if frame_len > MAX_FRAME_SIZE {
         return Err(ProtocolError::FrameTooLarge {
             size: frame_len,
@@ -400,10 +430,18 @@ pub fn decode_message_frame(frame: &[u8]) -> ProtocolResult<Message> {
         });
     }
 
-    let mut msg: Message = ciborium::from_reader(&frame[4 + FRAME_HEADER_SIZE..total])?;
-    msg.id = u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]);
+    let mut msg = decode_message_body(&frame[4 + FRAME_HEADER_SIZE..total])?;
+    msg.id = u32::from_be_bytes(frame[4..8].try_into().unwrap());
     msg.flags = frame[8];
     Ok(msg)
+}
+
+#[inline]
+fn decode_message_body(body: &[u8]) -> ProtocolResult<Message> {
+    if let Ok(Some(msg)) = wire::try_decode_message_body_fast(body) {
+        return Ok(msg);
+    }
+    Ok(ciborium::from_reader(body)?)
 }
 
 /// Encodes the fixed outer and generation-8 bulk headers, leaving the payload separate.
@@ -530,7 +568,19 @@ async fn write_header_and_body_all<W: AsyncWrite + Unpin>(
     header: &[u8],
     body: &[u8],
 ) -> std::io::Result<()> {
+    if body.is_empty() {
+        return writer.write_all(header).await;
+    }
+
+    const SMALL_COALESCE_BUF_SIZE: usize = 256;
     const COALESCE_BUF_SIZE: usize = 4096;
+
+    if header.len() + body.len() <= SMALL_COALESCE_BUF_SIZE {
+        let mut buf = [0u8; SMALL_COALESCE_BUF_SIZE];
+        buf[..header.len()].copy_from_slice(header);
+        buf[header.len()..header.len() + body.len()].copy_from_slice(body);
+        return writer.write_all(&buf[..header.len() + body.len()]).await;
+    }
 
     if header.len() < COALESCE_BUF_SIZE {
         let mut buf = [0u8; COALESCE_BUF_SIZE];
@@ -545,10 +595,7 @@ async fn write_header_and_body_all<W: AsyncWrite + Unpin>(
     }
 
     writer.write_all(header).await?;
-    if !body.is_empty() {
-        writer.write_all(body).await?;
-    }
-    Ok(())
+    writer.write_all(body).await
 }
 
 //--------------------------------------------------------------------------------------------------

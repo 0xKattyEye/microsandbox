@@ -355,8 +355,21 @@ impl Serialize for ControlMessageType {
 
 impl<'de> Deserialize<'de> for ControlMessageType {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let name = String::deserialize(deserializer)?;
-        Self::from_wire_str(&name)
-            .ok_or_else(|| serde::de::Error::custom("unknown control message type"))
+        struct ControlMessageTypeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ControlMessageTypeVisitor {
+            type Value = ControlMessageType;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a control message type string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                ControlMessageType::from_wire_str(v)
+                    .ok_or_else(|| serde::de::Error::custom("unknown control message type"))
+            }
+        }
+
+        deserializer.deserialize_str(ControlMessageTypeVisitor)
     }
 }

@@ -335,7 +335,7 @@ impl Message {
         id: u32,
         payload: &T,
     ) -> ProtocolResult<Self> {
-        let mut p = Vec::new();
+        let mut p = Vec::with_capacity(256);
         ciborium::into_writer(payload, &mut p)?;
         let flags = t.flags();
         Ok(Self {
@@ -349,7 +349,7 @@ impl Message {
 
     /// Deserializes the payload bytes into the given type.
     pub fn payload<T: DeserializeOwned>(&self) -> ProtocolResult<T> {
-        Ok(ciborium::from_reader(&self.p[..])?)
+        crate::wire::deserialize_cbor_slice(&self.p)
     }
 }
 
@@ -510,9 +510,22 @@ impl<'de> Deserialize<'de> for MessageType {
     where
         D: serde::Deserializer<'de>,
     {
-        let s = String::deserialize(deserializer)?;
-        Self::from_wire_str(&s)
-            .ok_or_else(|| serde::de::Error::custom(format!("unknown message type: {s}")))
+        struct MessageTypeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for MessageTypeVisitor {
+            type Value = MessageType;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a protocol message type string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                MessageType::from_wire_str(v)
+                    .ok_or_else(|| serde::de::Error::custom(format!("unknown message type: {v}")))
+            }
+        }
+
+        deserializer.deserialize_str(MessageTypeVisitor)
     }
 }
 
